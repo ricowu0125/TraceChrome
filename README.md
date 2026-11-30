@@ -1,0 +1,362 @@
+# TraceChrome
+
+TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
+
+编译好的 macOS arm64 浏览器发行包可直接从本仓库的 [GitHub Releases](https://github.com/ricowu0125/TraceChrome/releases/tag/macos-arm64-149.0.7796.0) 下载。
+
+---
+
+## 目录结构
+
+| 路径 | 作用 |
+|---|---|
+| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（提供 21 个工具：启动/停止浏览器、CDP 导航、`eval_js`、调用树/DOM/熵/网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
+| `README.md` | MCP 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
+
+---
+
+## 一、安装与启动 MCP 服务
+
+在 Apple Silicon Mac（macOS 12+，Node 18+）上，只需下载 Release 中的 `Chromium.app` 并构建 `trace-mcp-ts` 即可启动服务。
+
+### 1. 下载并准备 `Chromium.app`
+
+从 [GitHub Releases](https://github.com/ricowu0125/TraceChrome/releases/tag/macos-arm64-149.0.7796.0) 下载 `TraceChromium-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`。
+
+> **注意**：
+> - 发行版仅带链接器 ad-hoc 签名，未公证；首次运行前若被 macOS Gatekeeper 拦截，请执行：
+>   ```bash
+>   xattr -dr com.apple.quarantine /绝对路径/Chromium.app
+>   # 或
+>   xattr -cr /绝对路径/Chromium.app
+>   ```
+
+### 2. 安装与构建 `trace-mcp-ts`
+
+```bash
+cd trace-mcp-ts
+npm install && npm run build && npm test
+```
+
+### 3. 启动 MCP 服务（Streamable HTTP 模式 / stdio 模式）
+
+#### 方式 A：常驻 Streamable HTTP 服务（推荐，支持多 Agent 共享连接）
+
+```bash
+cd trace-mcp-ts
+TRACE_MCP_PORT=60148 \
+node dist/node-main.js \
+  --data-dir "$HOME/Library/Application Support/trace-shell" \
+  --chrome-bin "/绝对路径/Chromium.app/Contents/MacOS/Chromium"
+```
+
+- 启动后标准输出会打印 `@MCP_READY http://127.0.0.1:60148/mcp <discovery-path>`。
+- 实际监听地址同时写入发现文件：`<data-dir>/mcp-port.json`（含 `url`、`port`、`pid`）。
+- 健康检查：`curl http://127.0.0.1:60148/mcp` 返回 `{"ok":true,"server":"trace","version":"0.1.0","protocol":"2025-03-26","sessions":0}` 即表示服务就绪。
+
+**`node dist/node-main.js` 命令行参数与环境变量完整列表**：
+
+| 参数 / 环境变量 | 默认值 | 说明 |
+|---|---|---|
+| `TRACE_MCP_PORT`（环境变量） | 随机空闲端口（常用 `60148`） | 指定 HTTP MCP 服务监听端口（仅绑定 `127.0.0.1`） |
+| `--data-dir <DIR>` | `./shell-data` | 持久化配置（`config.json`）、端口发现文件（`mcp-port.json`）及默认会话存储根目录 |
+| `--chrome-bin <PATH>` | 自动探测 | 指定 `Chromium.app/Contents/MacOS/Chromium` 二进制绝对路径（会持久化写入 `<data-dir>/config.json`） |
+| `--trace-dir <DIR>` | `<data-dir>/traces` | 覆盖会话跟踪日志输出根目录（每个会话位于 `<trace-dir>/sessions/<timestamp>-<session_id>/`） |
+| `--profile <GEAR>` | `jscall` | 设置 UI/自动启动时的默认跟踪档位 |
+| `--auto-start [URL]` | 不自动启动 | 启动 HTTP 服务后立即自动拉起一个浏览器跟踪会话 |
+| `--quit-after <MS>` | 不自动退出 | 运行指定毫秒数后优雅关闭所有会话并退出（用于自动化脚本） |
+
+#### 方式 B：标准输入输出（stdio）模式
+
+若客户端希望以子进程 stdio 方式直接拉起 MCP：
+
+```bash
+TRACE_CHROME_BIN="/绝对路径/Chromium.app/Contents/MacOS/Chromium" \
+TRACE_MCP_ROOT="$HOME/Library/Application Support/trace-shell/traces" \
+node /绝对路径/trace-mcp-ts/dist/server-main.js
+```
+
+### 4. 注册到 Agent（Claude Code / Grok CLI / Cursor / Antigravity）
+
+确认 `GET http://127.0.0.1:60148/mcp` 返回 `ok: true` 后，将服务注册到客户端：
+
+```bash
+# Claude Code
+claude mcp add --transport http trace http://127.0.0.1:60148/mcp
+
+# Grok CLI
+grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
+```
+
+---
+
+## 二、全量配置说明（`trace_profile` 七档预设与 `extra_env` 环境变量大全）
+
+在调用 `browser_start`（或 `set_trace_config`）时，通过 `trace_profile` 选择预设档位，并通过 `extra_env` 传入细粒度 `MOZ_DOM_*` 环境变量覆盖。
+
+> **重要机制**：
+> 1. **启动期缓存语义**：内核所有 `MOZ_DOM_*` 环境变量在 Chromium 进程启动时读取一次并缓存到原子变量中（确保关闭态零开销），**运行中无法热切换档位**；修改档位或 `extra_env` 需 `browser_stop` 后重新 `browser_start`。
+> 2. **运行期动态闸门（Gate）**：唯一可在运行期动态开关的是 `set_trace_config(gate="open"|"close")`（前提是启动时在 `extra_env` 中配置了 `MOZ_DOM_TRACE_GATE` 路径）。
+> 3. **默认同步直写**：MCP 启动浏览器时默认自动注入 `MOZ_DOM_TRACE_ASYNC="0"`（同步落盘，保证进程被杀或崩溃时零丢尾）；如需极长会话异步缓冲写入，可在 `extra_env` 中显式传 `{"MOZ_DOM_TRACE_ASYNC": "1"}`。
+
+### 1. 七档 `trace_profile` 预设对照表
+
+| 档位名称 | 适用场景 | 自动开启的内核通道与环境变量 |
+|---|---|---|
+| `minimal` | 仅观察 DOM 属性读写基线 | `MOZ_DOM_TRACE=1`（仅写 `run.jsonl` 的 `get`/`set`/`call`/`construct`） |
+| `dom` | DOM + 事件 + 存储 + Cookie | `minimal` + `MOZ_DOM_EVENT_TRACE_FULL=1` + `MOZ_DOM_STORAGE_TRACE=1` + `MOZ_DOM_STORAGE_IDB_TRACE=1` + `MOZ_DOM_COOKIE_TRACE=1` |
+| `jscall`（**默认**） | 常规脚本逆向与调用树因果分析 | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1`（产出 `jscall/*.jsonl`、`*.bin`、`*.dict.jsonl` 及 `script_*.js`/`eval_*.js` 源码落盘） |
+| `jscall-opcode` | V8 字节码单步级深度逆向 | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1`（逐条字节码派发落盘，体积巨大，建议配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定目标脚本 URL） |
+| `wasm` | WebAssembly 模块与跨界调用分析 | `jscall` + `MOZ_DOM_WASM_DUMP=1` + `MOZ_DOM_WASM_INSN=1` + `MOZ_DOM_WASM_CALL=1`（落盘 `.wasm` 二进制、编译元信息、指令与 JS↔Wasm 互调） |
+| `network` | 网络请求与 JS 调用点关联抓包 | `jscall` + `MOZ_DOM_HTTP_PACKET_TRACE=1` + `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES=16777216` + `MOZ_DOM_WS_TRACE=1`（内核 URLLoader 直写，带 `origin_call_id` 与 gzip/br/deflate 自动解压） |
+| `full` | 强风控/反爬/指纹沙箱全量采集（推荐验收档） | 开启除逐字节码外的**全部通道**：`dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1`（时间/随机数/UUID 熵源）+ `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1`（含被 `try/catch` 吞掉的异常）+ `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER`（豁免全部高频 API 黑名单） |
+
+---
+
+### 2. `extra_env` 白名单环境变量完整参考手册
+
+`trace_profile`（当传入对象时）与 `extra_env` 会做严格的白名单校验，任何非 `MOZ_DOM_*` 或拼写错误的变量名都会立即抛错拒绝，防止静默失效。
+
+#### (1) JSCall 调用树、热循环聚合、源码落盘与字节码控制
+
+| 环境变量名 | 默认值 | 取值类型/范围 | 详细说明与使用方式 |
+|---|---|---|---|
+| `MOZ_DOM_JSCALL_TRACE` | `"0"`（`jscall` 及以上为 `"1"`） | `"1"` / `"0"` | 开启 V8 函数调用跟踪（生成 `jscall/trace_jscall_process_<pid>.{jsonl,bin,dict.jsonl}`） |
+| `MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT` | `"320"` | 非负整数 | **单函数热循环折叠阈值（核心调优项）**：<br>• 同一 `(func_id, kind)` 的非顶层函数前 `N` 次调用保留完整 `.bin` 槽与 `type: "call"` 明细；第 `N+1` 次起转入热循环聚合，冲刷为 `type: "call_aggregate"`（含 `calls`/`total_duration_us`/`p50_us`/`p99_us`/`first_seq`/`last_seq`/`dropped_detail`）。<br>• **零副作用丢失保证**：顶层根调用永不折叠；被折叠帧内部触发的任何 DOM / 网络 / 异常 / 新子函数调用自动穿透继承最近已记录祖先的 `call_id`。<br>• 设为 `"5000"`：保留每个函数前 5,000 次完整明细；<br>• 设为 `"0"`：**彻底关闭热循环折叠**，记录每一次函数调用。 |
+| `MOZ_DOM_JSCALL_MAX_RECORDS` | `"2000000"` | 非负整数 | 单进程 `jscall` 明细记录数硬熔断上限（默认 200 万条；超限写入一条 `{"type":"jscall_overflow","reason":"max_records"}` 后停止写明细；设为 `"0"` 关闭上限） |
+| `MOZ_DOM_JSCALL_MAX_FILE_BYTES` | `"536870912"` | 字节数 | 单进程 `jscall` `.jsonl` 文件体积硬熔断上限（默认 512 MB；超限写入 `{"type":"jscall_overflow","reason":"max_file_bytes"}`） |
+| `MOZ_DOM_JSCALL_SOURCE` | `"0"`（`jscall` 及以上为 `"1"`） | `"1"` 或 URL 子串 CSV | 落盘首次执行的 JS 脚本源码（`script_<sha256>_<len>.js`）与动态 `eval`/`Function` 源码（`eval_<sha256>_<len>.js`）。设为 `"1"` 采集全部内容脚本；也可传 `"app.js,turnstile"` 仅落盘 URL 匹配子串的脚本 |
+| `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION` | `"1"`（随 `JSCALL_TRACE` 默认开） | `"1"` / `"0"` | 在 V8 `Isolate::Throw` 处记录所有抛出的异常 `type: "exception_throw"`（含 `"caught": true/false`、`"error_name"`、`"message"` 及结构化 `"stack"` 数组），可捕获被混淆代码 `try/catch` 静默吞掉的探测异常 |
+| `MOZ_DOM_JSCALL_NATIVE` | `"0"`（`full` 为 `"1"`） | `"1"` / `"0"` | 开启后在 `jscall/*.jsonl` 中额外写入 WebIDL 方法/构造调用的 `type: "native_call"` 行（带 `"ref_seq"`、`"args"`、`"return_value"`） |
+| `MOZ_DOM_JSCALL_LIMIT` | `"0"`（不限） | 非负整数 | 单进程 `call_id` 分配总上限（0 为不限制） |
+| `MOZ_DOM_JSCALL_OPCODE_TRACE` | `"0"`（`jscall-opcode` 为 `"1"`） | `"1"` / `"0"` | 开启 V8 解释器逐字节码派发追踪 |
+| `MOZ_DOM_JSCALL_OPCODE_URL` | `""` | URL 子串 CSV 或 `"*"` | 限定开启逐字节码追踪的脚本 URL 子串（如 `"challenge.js"`；`"*""` 为匹配全部脚本，仅建议在短会话单点调试时使用） |
+| `MOZ_DOM_JSCALL_OPCODE_LIMIT` | `"0"` | 非负整数 | 字节码记录条数上限 |
+
+#### (2) 核心 DOM 追踪（`run.jsonl`）与值序列化控制
+
+| 环境变量名 | 默认值 | 取值类型/范围 | 详细说明与使用方式 |
+|---|---|---|---|
+| `MOZ_DOM_TRACE` | `"1"` | `"1"` / `"0"` | 核心 WebIDL 属性 `get`/`set`、方法 `call`、构造器 `construct`/`get_constructor`、Promise `promise_settle`、迭代器 `iterate` 及命名/索引拦截器追踪开关 |
+| `MOZ_DOM_TRACE_MAX_VALUE_BYTES` | `"16384"` | `256..16777216` | `run.jsonl` 中单个字符串、参数或对象的最大序列化 UTF-8 字节数（默认 16 KB）。超过该长度时自动在**合法的 UTF-8 码点边界**安全回退截断，在闭合引号内追加 `...`，并附加 `"value_truncated": true, "value_total_bytes": N` |
+| `MOZ_DOM_TRACE_UNFILTER` | `""`（`full` 全豁免） | 成员名 CSV | 默认高频黑名单包含 `requestAnimationFrame,cancelAnimationFrame,clearTimeout,clearInterval,getComputedStyle,scrollTo,scrollBy,getBoundingClientRect`；在此传入成员名 CSV 即可豁免录制（`full` 档已默认全部豁免） |
+| `MOZ_DOM_TRACE_ASYNC` | `"0"`（MCP 自动注入） | `"0"` / `"1"` | `"0"` 为同步直写落盘（防崩溃丢尾）；`"1"` 为后台线程队列异步批量落盘 |
+| `MOZ_DOM_TRACE_LIMIT` | `"0"`（不限） | 非负整数 | `run.jsonl` 单进程最大记录条数（0 为不限） |
+| `MOZ_DOM_TRACE_GATE` | `""` | 文件绝对路径 | 启用运行期文件闸门（配合 `set_trace_config(gate="open"|"close")` 控制暂停与恢复录制） |
+| `MOZ_DOM_TRACE_GATE_POLL_MS` | `"100"` | 毫秒整数 | Gate 文件状态轮询间隔（毫秒） |
+| `MOZ_DOM_TRACE_SELFTEST` | `"0"` | `"1"` / `"0"` | 设为 `"1"` 时实时输出 `<trace_root>/instrumented_interfaces.json`（包含当前进程已插桩的全部 WebIDL 接口与成员列表） |
+| `MOZ_DOM_TRACE_OPERATORS` / `MOZ_DOM_TRACE_INTERNAL` | `"0"`（`full` 为 `"1"`） | `"1"` / `"0"` | 开启 Reflect / Object / Intl 等内置元编程与内部钩子录制 |
+
+#### (3) 网络抓包（`http_packet/` & `websocket_*.jsonl`）
+
+| 环境变量名 | 默认值 | 取值类型/范围 | 详细说明与使用方式 |
+|---|---|---|---|
+| `MOZ_DOM_HTTP_PACKET_TRACE` | `"0"`（`network`/`full` 为 `"1"`） | `"1"` / `"0"` | 开启 Chromium 网络服务层 `URLLoader` 原始报文落盘（生成 `http_packet/index.jsonl`、`requests/`、`bodies/`，天然携带渲染进程 `origin_pid` 与 `origin_call_id`，零 CDP 探测特征） |
+| `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES` | `"16777216"`（16 MB） | `256..16777216` | 单条 HTTP 请求/响应体最大落盘字节数（默认 16 MB，支持 gzip / brotli / deflate 压缩体完整落盘并在 MCP 侧自动解压为 `decompressedText`） |
+| `MOZ_DOM_HTTP_PACKET_CAPTURE_URL` | `""`（全采） | URL 子串 CSV | 按 URL 子串过滤需落盘的 HTTP 报文（空字符串表示捕获全部 URL） |
+| `MOZ_DOM_WS_TRACE` | `"0"`（`network`/`full` 为 `"1"`） | `"1"` / `"0"` | 开启 WebSocket 握手（`websocket_handshake.jsonl`）与收发帧（`websocket_frames.jsonl`）落盘，并在渲染进程 `jscall` 中记录 `type: "ws_bind"` 关联调用点 |
+| `MOZ_DOM_WS_MAX_BYTES` | `"65536"` | 字节数 | 单条 WebSocket 帧 payload 最大落盘字节数 |
+
+#### (4) 事件、存储、Cookie、Wasm 与熵源（Entropy）
+
+| 环境变量名 | 默认值 | 详细说明 |
+|---|---|---|
+| `MOZ_DOM_EVENT_TRACE_FULL` / `MOZ_DOM_EVENT_TRACE` | `dom` 及以上为 `"1"` | 开启 DOM 事件派发（`event_dispatch`）、监听器注册（`eventListenerAdds`）与回调触发（`eventListenerCalls`）追踪，落盘于 `event/trace_event_process_<pid>.jsonl` |
+| `MOZ_DOM_STORAGE_TRACE` / `MOZ_DOM_STORAGE_IDB_TRACE` | `dom` 及以上为 `"1"` | 开启 `localStorage` / `sessionStorage`（`getItem`/`setItem`/`removeItem`/`clear`/`key`，带 `origin_call_id` 与新旧值对比）及 `IndexedDB` 两阶段事务追踪，落盘于 `storage/trace_storage_process_<pid>.jsonl` |
+| `MOZ_DOM_COOKIE_TRACE` | `dom` 及以上为 `"1"` | 开启 `document.cookie` 与 HTTP `Set-Cookie` 读写决策追踪，落盘于 `cookie/trace_cookie_process_<pid>.jsonl` |
+| `MOZ_DOM_WASM_DUMP` / `MOZ_DOM_WASM_INSN` / `MOZ_DOM_WASM_CALL` | `wasm`/`full` 为 `"1"` | 开启 `.wasm` 模块落盘（`wasm/wasm_<sha256>_<len>.wasm`）、指令追踪与 `js_to_wasm` / `wasm_to_js` 跨界调用记录（`wasm/trace_wasm_process_<pid>.jsonl`） |
+| `MOZ_DOM_WASM_DUMP_MAX` / `MOZ_DOM_WASM_DUMP_TOTAL` | `8MiB` / `128MiB` | 单个 `.wasm` 模块最大落盘字节数与单进程累计 `.wasm` 落盘配额 |
+| `MOZ_DOM_ENTROPY_TRACE` | `full` 为 `"1"` | 开启时间与随机熵源录制（`Date.now`、`performance.now`、`Math.random`、`crypto.getRandomValues` 全量字节 SHA256 与 hex、`crypto.randomUUID`），落盘于 `entropy/trace_entropy_process_<pid>.jsonl`，用于确定性重放沙箱构建 |
+
+---
+
+## 三、21 个 MCP 工具完整使用手册
+
+多数工具的 `session_id` 参数可省略：当前只有一个 `running` 会话时自动选用它，否则选用最近创建的会话；同时开启多个会话时请显式传入 `session_id`。
+
+### 1. 浏览器与会话生命周期控制（9 个工具）
+
+#### ① `browser_start` —— 启动浏览器并注入 Trace 环境
+- **参数**：
+  - `url`（`string`，可选）：启动后初始打开的 URL。
+  - `trace_profile`（`string | object`，默认 `"jscall"`）：预设档位名（`minimal` / `dom` / `jscall` / `jscall-opcode` / `wasm` / `network` / `full`）或显式 `MOZ_DOM_*` 键值对象。
+  - `headless`（`boolean`，默认 `true`）：
+    - `false`（**有头真机模式，强风控/Turnstile/WebGPU 首选**）：弹出真实窗口，启用 Apple Metal 硬件 GPU，不传 `--headless`，**`navigator.webdriver === false`**；
+    - `true`（无头模式）：后台静默运行，自动附加 `--headless --disable-gpu`。
+  - `extra_env`（`object`，可选）：附加或覆盖白名单内的 `MOZ_DOM_*` 环境变量。
+  - `extra_args`（`string[]`，可选）：附加 Chromium 启动命令行参数（注：`--no-sandbox` 与 `--no-first-run` 恒自动注入）。
+  - `timeout_s`（`integer`，默认 `60`）：等待 DevTools 端口就绪超时秒数。
+- **调用示例**：
+  ```json
+  {
+    "url": "https://app.vmiss.com/",
+    "trace_profile": "full",
+    "headless": false,
+    "extra_env": {
+      "MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "1000"
+    }
+  }
+  ```
+- **返回**：`{ session_id, trace_root, chrome_pid, devtools_ws, profile, env_applied, chrome_log }`。
+
+#### ② `browser_navigate` —— 纯净 CDP 页面导航
+- **参数**：
+  - `url`（`string`，**必填**）：目标 URL。
+  - `wait_until`（`"load" | "idle" | "none"`，默认 `"load"`）：等待页面加载完成条件。
+  - `timeout_ms`（`integer`，默认 `30000`）：超时毫秒数。
+  - `session_id`（`string`，可选）。
+- **特点**：底层仅发 `Page.navigate`，**不调用 `Runtime.enable`**，零 CDP 注入痕迹。
+
+#### ③ `eval_js` —— 页面上下文单次 JS 求值
+- **参数**：
+  - `expression`（`string`，**必填**）：要执行的 JS 表达式。
+  - `await_promise`（`boolean`，默认 `false`）：若表达式返回 Promise（如 `fetch`），设为 `true` 等待其 resolve。
+  - `return_by_value`（`boolean`，默认 `true`）：按 JSON 值返回结果。
+  - `timeout_ms`（`integer`，默认 `10000`）。
+  - `session_id`（`string`，可选）。
+
+#### ④ `wait_for` —— 条件轮询等待（避免盲目 sleep）
+- **参数**：
+  - `condition`（`object`）：
+    - `new_records_of_type`（`string`）：等待新增某类型记录（如 `"call"`、`"cookieWrites"`）；
+    - `call_count_ge`（`integer`）：等待新增 JS 调用数 $\ge N$；
+    - `min_flow_count`（`integer`）：等待 HTTP 网络流数量 $\ge N$；
+    - `trace_idle_ms`（`integer`）：等待所有日志文件静默无新增达 $N$ 毫秒；
+    - `chrome_exit`（`boolean`）：等待浏览器进程退出。
+  - `timeout_ms`（`integer`，默认 `15000`）。
+  - `session_id`（`string`，可选）。
+- **调用示例**：
+  ```json
+  {
+    "condition": { "min_flow_count": 10, "trace_idle_ms": 2000 },
+    "timeout_ms": 15000
+  }
+  ```
+
+#### ⑤ `set_trace_config` —— 运行期动态闸门（Gate）与下轮档位预设
+- **参数**：
+  - `gate`（`"open" | "close" | null`）：在运行中动态开启（写 gate 文件）或暂停（删 gate 文件）日志落盘。
+  - `profile`（`string | object`）：预设下一次 `browser_start` 的档位。
+  - `session_id`（`string`，可选）。
+
+#### ⑥ `browser_status` —— 实时进程存活与资源监控
+- **参数**：`session_id`（`string`，可选）。
+- **返回**：`alive`、`pid`、`current_url`、`uptime_s`、进程组累计 CPU 时间 `cpu_s` 与常驻内存 `mem_bytes`、`gate_open`。
+
+#### ⑦ `browser_stop` —— 优雅停止浏览器并汇总文件清单
+- **参数**：`session_id`（`string`，可选）、`grace_ms`（`integer`，默认 `3000`）。
+- **行为**：发送 `SIGTERM`（触发内核 `atexit` 冲刷所有未落盘的 JSCT 槽与 `call_aggregate` 桶），等待日志文件大小稳定后返回全量文件统计与 `source_files` 源码汇总。
+
+#### ⑧ `list_sessions` —— 列出所有历史与活跃会话
+- **参数**：无。返回所有会话的 `session_id`、`state`（`running`/`stopped`/`crashed`）、`profile`、`trace_root`、`url_history`。
+
+#### ⑨ `get_session_status` & ⑩ `cleanup_session` —— 会话磁盘状态与清理
+- **`get_session_status`**：返回指定会话各模块 `.jsonl`/`.bin` 文件的行数、字节数、最后写入时间、源码文件汇总 `source_files` 及总磁盘占用 `disk_bytes`。
+- **`cleanup_session`**：参数 `session_id`（**必填**），彻底删除已停止会话的磁盘目录释放空间。
+
+---
+
+### 2. 调用树、源码与多通道日志检索（6 个工具）
+
+#### ⑪ `get_summary` —— 全局日志概览（**分析任何会话的第一步**）
+- **参数**：
+  - `log`（`"all" | "domtrace" | "jscall" | "cookie" | "storage" | "event" | "wasm" | "entropy"`，默认 `"all"`）。
+  - `session_id`（`string`，可选）。
+- **返回**：每个通道的总行数 `lines`、字节数 `bytes`、`invalid_lines`、事件类型直方图 `type_histogram`、涉及的进程列表 `pid_set`、时间戳范围 `ts_range`、最慢调用排行 `call_stats.slowest` 以及各渲染进程 `.bin` 二进制槽的配对闭合统计 `jsct: { slots, paired, open_enters, orphan_leaves }`。
+
+#### ⑫ `get_call_tree` —— 因果调用树渲染与副作用挂载（核心工具）
+- **参数**：
+  - `pid`（`integer`，可选）：指定渲染进程 PID（从 `get_summary` 的 `jscall.pid_set` 获取）；省略时自动均衡渲染所有进程的顶层调用树。
+  - `format`（`"text" | "json"`，默认 `"text"`）：`"text"` 输出紧凑缩进树；`"json"` 输出结构化节点树、进程统计 `stats`（含 `aggregated_buckets` / `aggregated_calls` / `aggregated_dropped_detail`）、`ambient` 与 `unresolved_effects`。
+  - `max_depth`（`integer`，默认 `6`，最大 `64`）：展开深度上限。
+  - `max_nodes`（`integer`，默认 `200`，最大 `2000`）：单次返回节点预算。
+  - `min_duration_us`（`integer`，默认 `0`）：过滤掉耗时低于该微秒数的细碎分支（根节点与异常节点自动豁免）。
+  - `focus`（`string`，可选）：按函数名、脚本 URL（含 `eval_*.js`）或调用类型子串过滤，仅保留命中节点及其祖先路径。
+  - `root_call_id`（`integer`，可选）：以指定 `call_id` 为根展开局部子树（不受限于顶层根）。
+  - `include`（`object`，可选）：`{ dom: true, http: true, exceptions: true }` 控制是否在树节点旁渲染挂载的 DOM 副作用计数（`ev:N`）与 HTTP 请求流标记（`⮑ GET https://... →200`）。
+
+#### ⑬ `get_call_detail` —— 单个调用节点的全量钻取（含源码上下文）
+- **参数**：
+  - `pid`（`integer`，**必填**）：渲染进程 PID。
+  - `call_id`（`integer`，**必填**）：调用树中的 `[call_id]`（即 `seq`）。
+  - `source_context_lines`（`integer`，默认 `5`，最大 `50`）：自动定位落盘的 `script_<sha256>_<len>.js` 或 `eval_<sha256>_<len>.js` 并截取函数定义行前后的源码上下文（自动裁剪百万级空白缩进与超长单行）。
+- **返回**：该调用的父节点、直接子调用列表（前 50 项）、挂载在该调用下的全部 DOM/Cookie/Storage/Event 记录明细 `effects.records`、触发的网络请求 `flows`、二进制槽位信息 `slots`（含 `opcode` 与 `pc` 字节码偏移）以及源码片段 `source_context`。
+
+#### ⑭ `get_func_dict` —— 查询函数字典表（`*.dict.jsonl`）
+- **参数**：`pid`（`integer`，可选）、`url_contains`（`string`，可选）、`kind`（`"js" | "native"`，可选）、`cursor`（`string`，可选）。
+- **返回**：函数级 `func_id` 到 `{ name, url, line, column, key }` 的精确映射（同一脚本内的每个函数拥有独立的 `func_id`、真实函数名、1-based 行号、0-based 列号及 64 位 `key = (script_id << 32) | func_offset`）。
+
+#### ⑮ `get_script_source` —— 读取落盘的 JS 脚本或动态 `eval` 源码
+- **参数**：
+  - `sha256`（`string`，可选）：脚本 SHA256 子串；
+  - `func_id`（`integer`，可选）：直接传 `func_id` 自动查找对应源码文件；
+  - `url_contains`（`string`，可选）：按脚本文件名或内容子串匹配；
+  - `line_range`（`[start_line, end_line]`，1-based 闭区间，可选）：按行分页读取；
+  - `max_bytes`（`integer`，默认 `65536`）：单次最大返回字节数；
+  - `trim_leading_whitespace`（`boolean`，默认 `false`）：设为 `true` 自动剥离反爬脚本头部的百万空格填充并返回 `leading_whitespace_trimmed_bytes`。
+
+#### ⑯ `get_records` —— 多通道原始 `.jsonl` 流式过滤与游标分页
+- **参数**：
+  - `log`（`"domtrace" | "jscall" | "cookie" | "storage" | "event" | "wasm" | "entropy"`，默认 `"domtrace"`）。
+  - `filters`（`object`，可选）：
+    - `type`（`string[]`）：如 `["call", "construct"]`、`["exception_throw"]`、`["eval_call"]`、`["reflect"]`、`["call_aggregate"]`；
+    - `interface`（`string`）：如 `"CSSStyleDeclaration"`、`"WebGLRenderingContext"`、`"Storage"`、`"Window"`；
+    - `member`（`string`）：如 `"atob"`、`"set display"`、`"getParameter"`；
+    - `origin_call_id`（`integer`）：精确查找某次 JS 函数调用触发的所有副作用记录；
+    - `pid`（`integer`）：按进程 PID 过滤；
+    - `url_contains`（`string`）：按 URL 或调用栈文件名子串过滤；
+    - `since_seq`（`integer`）：仅返回 `seq >= since_seq` 的记录；
+    - `text`（`string`）：全文子串搜索。
+  - `mode`（`"compact" | "raw"`，默认 `"compact"`）：`"compact"` 模式将调用栈折叠为栈顶第 1 帧并将超长值预览截断为 80 字符；**需要查看完整展开对象/完整参数/完整调用栈时请传 `"mode": "raw"`**。
+  - `limit`（`integer`，默认 `50`，最大 `500`）。
+  - `cursor`（`string`，可选）：传入上一页返回的 `next_cursor` 继续向后翻页。
+
+---
+
+### 3. 网络报文、WebSocket 与 WebAssembly 专用工具（5 个工具）
+
+#### ⑰ `get_http_flows` —— 查询 HTTP/HTTPS 请求流列表
+- **参数**：
+  - `filters`（`object`，可选）：`{ url_contains, method, status: [200, 403], from_cache, from_service_worker, origin_call_id }`。
+  - `mode`（`"compact" | "full"`，默认 `"compact"`）：`"full"` 模式附带完整请求/响应头与重定向链。
+  - `backend`（`"urlloader" | "cdp"`，可选）：`network`/`full` 档默认走内核 `"urlloader"` 直读（带 `origin_pid` 与 `origin_call_id`）。
+  - `limit`（`integer`，默认 `50`）、`cursor`（`string`，可选）。
+
+#### ⑱ `get_request_detail` —— 查看单条 HTTP 请求/响应头与自动解压正文
+- **参数**：
+  - `request_key`（`string`，**必填**，取自 `get_http_flows` 返回的 `request_key`）。
+  - `include_body`（`boolean`，默认 `true`）。
+  - `body_max_bytes`（`integer`，默认 `16384`，最大 `65536`）。
+- **返回**：完整的请求头、响应头、POST 请求体、响应体原始字节/base64、完整 SHA256，以及对 `gzip` / `br` / `deflate` 压缩响应自动解压后的明文 `decompressedText`。
+
+#### ⑲ `get_websocket_handshakes` & ⑳ `get_websocket_frames` —— WebSocket 握手与帧分析
+- **`get_websocket_handshakes`**：参数 `url_contains`（可选），返回 WebSocket 建连握手 URL、状态码与请求/响应头。
+- **`get_websocket_frames`**：参数 `url_contains`、`direction`（`"send" | "recv"`）、`opcode`（`integer`）、`limit`、`cursor`，返回每帧的方向、opcode、FIN 标志、长度与 base64 载荷 `payload_b64`。
+
+#### ㉑ `get_wasm` —— WebAssembly 模块与跨界调用分析
+- **参数**：
+  - `what`（`"modules" | "meta" | "insns" | "calls"`，默认 `"modules"`）：
+    - `"modules"`：列出落盘的 `wasm_<sha256>_<len>.wasm` 文件路径、字节大小与 SHA256；
+    - `"meta"`：Wasm 模块编译/实例化元信息（导入/导出表）；
+    - `"calls"`：`js_to_wasm` 与 `wasm_to_js` 跨界调用明细（含参数、返回值、`origin_call_id`、`tid`、`context_id`）；
+    - `"insns"`：Wasm 指令级追踪记录。
+  - `sha256`（`string`，可选）：按模块 SHA256 过滤。
+  - `limit`（`integer`，默认 `50`）、`cursor`（`string`，可选）。
+
+---
+
+## 四、Agent 逆向分析最佳实践工作流
+
+1. **强风控/反爬站点采集起手式**：
+   - 使用 `browser_start(url="...", trace_profile="full", headless=false)` 启动有头全量会话（同时具备真实 Metal GPU、`navigator.webdriver === false`、16MB 网络抓包自动解压、熵源录制、异常捕获与函数级调用树）。
+   - 用 `wait_for(condition={"min_flow_count": 5, "trace_idle_ms": 2000})` 等待核心脚本与网络请求落盘，然后调用 `browser_stop` 收口日志。
+2. **自顶向下定位加密/签名入口**：
+   - 先调 `get_summary()` 查看各进程 `pid_set` 与事件分布；
+   - 调 `get_http_flows(filters={"url_contains": "/api/"})` 找到目标加密请求，记下其 `origin_pid`、`origin_call_id` 与 `request_key`；
+   - 调 `get_request_detail(request_key="...")` 查看请求载荷与自动解压后的响应明文；
+   - 调 `get_call_detail(pid=origin_pid, call_id=origin_call_id)` 或 `get_call_tree(pid=origin_pid, root_call_id=origin_call_id)`，一键定位发起该请求的精确 JS 函数、行号、源码上下文及同调用链下的全部 DOM/Storage/Entropy 访问。
+3. **排查混淆 VM 中的环境探测与暗桩**：
+   - 查被吞掉的探测异常：`get_records(log="jscall", filters={"type": ["exception_throw"]}, mode="raw")`；
+   - 查动态生成的 `eval` 代码与返回值：`get_records(log="jscall", filters={"type": ["eval_call"]}, mode="raw")`；
+   - 查 CSS / WebGL / Canvas / WebRTC 指纹读取：`get_records(log="domtrace", filters={"interface": "CSSStyleDeclaration"}, mode="raw")`；
+   - 查热循环统计：`get_records(log="jscall", filters={"type": ["call_aggregate"]}, mode="raw")`。若需要对某个高频 VM 分发函数保留更多单步调用节点，可在下次 `browser_start` 时通过 `extra_env: {"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}`（或 `"0"` 关闭折叠）重新采集。

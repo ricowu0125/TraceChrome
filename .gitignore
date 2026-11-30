@@ -1,0 +1,20 @@
+# 上游整树、内核源码补丁与内部记录不进公开仓库
+/chromium/
+/depot_tools/
+/e2e/
+/overlay/
+/scripts/
+/todo.md
+/fix_plan*.md
+/code.js
+/package-lock.json
+/chromium-build.*
+/chromium-fetch.*
+/chromium-metal.log
+
+node_modules/
+dist/
+dist-tests/
+.electron-cache/
+*.log
+.DS_Store

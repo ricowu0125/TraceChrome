@@ -1,0 +1,32 @@
+{
+  "name": "trace-mcp-ts",
+  "version": "0.1.0",
+  "description": "Trace MCP server (TypeScript): control Chromium, consume domtrace/jscall/http/wasm/entropy logs, supporting both Streamable HTTP (dist/node-main.js) and stdio (dist/server-main.js) transports.",
+  "private": true,
+  "engines": {
+    "node": ">=16"
+  },
+  "main": "dist/index.js",
+  "bin": {
+    "trace-mcp-ts": "dist/server-main.js",
+    "trace-mcp-http": "dist/node-main.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/test-*.js",
+    "test-fast": "tsc -p tsconfig.tests.json && node --test dist-tests/tests/test-*.js --test-name-pattern='^(?!.*ChromeSpawn)'",
+    "selftest": "node dist-tests/scripts/mcp-selftest.js",
+    "e2e": "node dist-tests/scripts/e2e-mcp2.js",
+    "compare": "node dist-tests/scripts/compare-trees.js",
+    "start": "node dist/node-main.js",
+    "start:stdio": "node dist/server-main.js"
+  },
+  "dependencies": {
+    "ws": "^8.17.0"
+  },
+  "devDependencies": {
+    "@types/node": "^16.18.126",
+    "@types/ws": "^8.18.2",
+    "typescript": "^4.9.5"
+  }
+}
