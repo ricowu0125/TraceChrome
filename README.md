@@ -1,5 +1,11 @@
 # TraceChrome
 
+<p>
+  <strong><a href="#chinese">中文</a></strong> | <a href="#english">English</a>
+</p>
+
+<a id="chinese"></a>
+
 TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
 
 编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.2.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0) 下载。
@@ -12,7 +18,7 @@ TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Appl
 |---|---|
 | `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（提供 21 个工具：启动/停止浏览器、CDP 导航、`eval_js`、调用树/DOM/熵/网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
 | `tracechrome-js-reverse/` | 配套的 JS 逆向与补环境 Agent Skill（整合 TraceChrome MCP 21 工具取证工作流、修复版 `assets/rtproxy.js` Node 代理探测、21 个 DOM/BOM 环境对象库、29 个主流风控/验证码产品专项参考与证据门禁） |
-| `README.md` | MCP 与配套 Skill 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
+| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
 
 ---
 
@@ -408,3 +414,291 @@ cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
 
 ### `v0.1.0`（Tag: `macos-arm64-149.0.7796.0`）
 - 初始版本：合并 Streamable HTTP 与 stdio 双传输层至 `trace-mcp-ts`，提供 21 个 MCP 工具与 Chromium `149.0.7796.0` 初版追踪内核。
+
+---
+
+<a id="english"></a>
+
+# TraceChrome (English)
+
+<p>
+  <a href="#chinese">中文</a> | <strong><a href="#english">English</a></strong>
+</p>
+
+TraceChrome is a macOS Apple Silicon browser distribution (`Chromium.app`) engineered for kernel-level browser behavior tracing and high-fidelity JavaScript sandbox reverse engineering, paired with a pure-Node MCP server (`trace-mcp-ts`) supporting both Streamable HTTP and stdio transports.
+
+Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0).
+
+---
+
+## Repository Structure
+
+| Path | Description |
+|---|---|
+| `trace-mcp-ts/` | Core MCP server with dual Streamable HTTP & stdio transports (21 tools covering browser lifecycle, stealth CDP navigation, `eval_js`, causal call trees, DOM/BOM, entropy, HTTP/WebSocket, and Wasm trace inspection; HTTP daemon entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
+| `tracechrome-js-reverse/` | Companion Agent Skill for JS reverse engineering and Node environment emulation (integrating the 21-tool TraceChrome MCP forensics workflow, patched `assets/rtproxy.js` proxy logger, 21 DOM/BOM environment object references, 29 anti-bot/captcha product playbooks, and strict evidence gates) |
+| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 21-tool MCP manual |
+
+---
+
+## 1. Installation & Starting the MCP Server
+
+On Apple Silicon Macs (macOS 12+, Node 18+), download `Chromium.app` from GitHub Releases and build `trace-mcp-ts`.
+
+### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.2.0`)
+
+Download `TraceChromium-v0.2.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
+
+> **Note**:
+> - The release binary uses linker ad-hoc signing and is not notarized. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
+>   ```bash
+>   xattr -dr com.apple.quarantine /absolute/path/to/Chromium.app
+>   # or
+>   xattr -cr /absolute/path/to/Chromium.app
+>   ```
+
+### 1.2 Install & Build `trace-mcp-ts`
+
+```bash
+cd trace-mcp-ts
+npm install && npm run build && npm test
+```
+
+### 1.3 Start the MCP Server (Streamable HTTP / stdio)
+
+#### Option A: Persistent Streamable HTTP Daemon (Recommended for multi-agent sharing)
+
+```bash
+cd trace-mcp-ts
+TRACE_MCP_PORT=60148 \
+node dist/node-main.js \
+  --data-dir "$HOME/Library/Application Support/trace-shell" \
+  --chrome-bin "/absolute/path/to/Chromium.app/Contents/MacOS/Chromium"
+```
+
+- On startup, stdout prints `@MCP_READY http://127.0.0.1:60148/mcp <discovery-path>`.
+- The active endpoint is also persisted to `<data-dir>/mcp-port.json` (`url`, `port`, `pid`).
+- Health check: `curl http://127.0.0.1:60148/mcp` returns `{"ok":true,"server":"trace","version":"0.2.0","protocol":"2025-03-26","sessions":0}`.
+
+**Complete CLI Flags & Environment Variables for `node dist/node-main.js`**:
+
+| Flag / Env Var | Default | Description |
+|---|---|---|
+| `TRACE_MCP_PORT` (env) | Random free port (commonly `60148`) | HTTP MCP server port (binds to `127.0.0.1` only) |
+| `--data-dir <DIR>` | `./shell-data` | Directory for persisted config (`config.json`), port discovery (`mcp-port.json`), and default session storage |
+| `--chrome-bin <PATH>` | Auto-detected | Absolute path to `Chromium.app/Contents/MacOS/Chromium` (persisted to `<data-dir>/config.json`) |
+| `--trace-dir <DIR>` | `<data-dir>/traces` | Override root directory for trace session logs (each session writes to `<trace-dir>/sessions/<timestamp>-<session_id>/`) |
+| `--profile <GEAR>` | `jscall` | Default trace profile for UI / `--auto-start` |
+| `--auto-start [URL]` | Disabled | Automatically launch a traced browser session right after the HTTP server boots |
+| `--quit-after <MS>` | Disabled | Gracefully stop all sessions and exit after `<MS>` milliseconds (useful for automation) |
+
+#### Option B: Standard I/O (stdio) Mode
+
+For clients that spawn the MCP server directly as a stdio subprocess:
+
+```bash
+TRACE_CHROME_BIN="/absolute/path/to/Chromium.app/Contents/MacOS/Chromium" \
+TRACE_MCP_ROOT="$HOME/Library/Application Support/trace-shell/traces" \
+node /absolute/path/to/trace-mcp-ts/dist/server-main.js
+```
+
+### 1.4 Register with AI Agents (Claude Code / Grok CLI / Cursor / Antigravity)
+
+Once `GET http://127.0.0.1:60148/mcp` returns `ok: true`, register the server with your client:
+
+```bash
+# Claude Code
+claude mcp add --transport http trace http://127.0.0.1:60148/mcp
+
+# Grok CLI
+grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
+```
+
+### 1.5 Install the Companion Reverse-Engineering Skill (`tracechrome-js-reverse`)
+
+This repository ships a dedicated JS reverse-engineering & Node environment-emulation Skill in `tracechrome-js-reverse/`, providing:
+- **21-Tool TraceChrome MCP Forensics Workflow**: `browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`, turning real Chromium kernel traces directly into actionable emulation ground truth.
+- **Local Node Proxy Probing Loop**: Ships a fixed `assets/rtproxy.js` (structured `proxylog.jsonl` output, Symbol-safe serialization, WeakMap-based `fun_to_native` preventing `Object.getOwnPropertySymbols` leaks), plus `assets/native_to_string.js`, `assets/node-v8-undetectable-addon/`, and `scripts/trace_query.py`.
+- **Domain Knowledge Base & Hard Quality Gates**: 21 DOM/BOM object reference guides (`references/env-objects/`), 29 anti-bot/captcha product playbooks (`references/products/` — covering Ruishu RS6, Akamai, Cloudflare, DataDome, Kasada, PerimeterX, Aliyun/Tencent/Douyin captchas, etc.), and strict anti-fake-completion & anti-VMP-instrumentation guardrails.
+
+Copy or symlink `tracechrome-js-reverse/` into your Agent's skills directory:
+
+```bash
+# 1. Antigravity (global)
+mkdir -p ~/.gemini/config/skills
+cp -R ./tracechrome-js-reverse ~/.gemini/config/skills/tracechrome-js-reverse
+
+# 2. Claude Code (global)
+mkdir -p ~/.claude/skills
+cp -R ./tracechrome-js-reverse ~/.claude/skills/tracechrome-js-reverse
+
+# 3. Codex CLI (global)
+mkdir -p ~/.codex/skills
+cp -R ./tracechrome-js-reverse ~/.codex/skills/tracechrome-js-reverse
+
+# 4. Workspace-scoped only
+mkdir -p ./.agents/skills
+cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
+```
+
+> **Usage**: Start a new session and ask your Agent to use the `tracechrome-js-reverse` skill together with TraceChrome MCP to analyze a target URL and build a standalone Node `code.js` + `test.py`.
+> **Note**: Full TraceChrome MCP parameters and `extra_env` tuning are synchronized inside `tracechrome-js-reverse/references/tracechrome-mcp-tools.md` — no external MITM proxy setup is needed.
+
+---
+
+## 2. Full Configuration Reference (`trace_profile` & `extra_env`)
+
+Pass `trace_profile` when calling `browser_start` (or `set_trace_config`) to select a preset tier, and pass `extra_env` to override fine-grained `MOZ_DOM_*` kernel variables.
+
+> **Key Mechanics**:
+> 1. **Startup-cached semantics**: All `MOZ_DOM_*` environment variables are read once at Chromium process startup and cached in atomics (guaranteeing zero overhead when disabled). **Profiles cannot be hot-swapped at runtime**; call `browser_stop` then `browser_start` to change profiles or `extra_env`.
+> 2. **Runtime Dynamic Gate**: The only live runtime toggle is `set_trace_config(gate="open"|"close")` (requires configuring `MOZ_DOM_TRACE_GATE` via `extra_env` at startup).
+> 3. **Synchronous Flush by Default**: MCP automatically injects `MOZ_DOM_TRACE_ASYNC="0"` (synchronous write-through to prevent tail loss on kill/crash). For very long sessions, explicitly pass `{"MOZ_DOM_TRACE_ASYNC": "1"}` in `extra_env`.
+
+### 2.1 The 7 `trace_profile` Presets
+
+| Profile | Best For | Enabled Kernel Channels & Env Vars |
+|---|---|---|
+| `minimal` | Baseline DOM property reads/writes only | `MOZ_DOM_TRACE=1` (`run.jsonl` `get`/`set`/`call`/`construct` only) |
+| `dom` | DOM + Events + Storage + Cookies | `minimal` + `MOZ_DOM_EVENT_TRACE_FULL=1` + `MOZ_DOM_STORAGE_TRACE=1` + `MOZ_DOM_STORAGE_IDB_TRACE=1` + `MOZ_DOM_COOKIE_TRACE=1` |
+| `jscall` (**default**) | General JS reverse engineering & call-tree causality | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1` (writes `jscall/*.jsonl`, `*.bin`, `*.dict.jsonl`, and `script_*.js`/`eval_*.js` sources) |
+| `jscall-opcode` | V8 bytecode-level single-step tracing | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1` (very large output; pair with `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` to scope to target script URLs) |
+| `wasm` | WebAssembly module dumping & JS↔Wasm boundary calls | `jscall` + `MOZ_DOM_WASM_DUMP=1` + `MOZ_DOM_WASM_INSN=1` + `MOZ_DOM_WASM_CALL=1` (dumps `.wasm` binaries, metadata, instructions, and cross-boundary calls) |
+| `network` | Kernel-level HTTP/WS capture linked to JS `origin_call_id` | `jscall` + `MOZ_DOM_HTTP_PACKET_TRACE=1` + `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES=16777216` + `MOZ_DOM_WS_TRACE=1` (direct `URLLoader` capture with auto gzip/br/deflate decompression) |
+| `full` | High-security anti-bot / fingerprint / Turnstile full capture (recommended) | Enables **all channels except per-opcode**: `dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1` (time/RNG/UUID entropy) + `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1` (captures swallowed `try/catch` exceptions) + `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER` (disables high-frequency API blacklist) |
+
+### 2.2 Complete `extra_env` Whitelist Reference
+
+Both object-form `trace_profile` and `extra_env` are strictly validated against the `MOZ_DOM_*` whitelist — unknown or misspelled keys throw immediately to prevent silent no-ops.
+
+#### (1) JSCall Call Tree, Hot-Loop Aggregation, Source Dumping & Bytecode
+
+| Env Var | Default | Type / Range | Description |
+|---|---|---|---|
+| `MOZ_DOM_JSCALL_TRACE` | `"0"` (`"1"` for `jscall`+) | `"1"` / `"0"` | Enable V8 JS function call tracing (`jscall/trace_jscall_process_<pid>.{jsonl,bin,dict.jsonl}`) |
+| `MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT` | `"320"` | Non-negative int | **Per-function hot-loop folding threshold (key tuning knob)**:<br>• Keeps full `.bin` slots and `type: "call"` details for the first `N` non-root calls per `(func_id, kind)`; from call `N+1` onward, folds into `type: "call_aggregate"` (`calls`, `total_duration_us`, `p50_us`, `p99_us`, `first_seq`, `last_seq`, `dropped_detail`).<br>• **Zero side-effect loss**: Top-level root calls are never folded; any DOM/HTTP/exception/nested-callee activity inside a folded frame transparently inherits the nearest recorded ancestor's `call_id`.<br>• Set `"5000"` to retain full detail for the first 5,000 calls per function.<br>• Set `"0"` to **disable hot-loop folding completely** and log every single call. |
+| `MOZ_DOM_JSCALL_MAX_RECORDS` | `"2000000"` | Non-negative int | Per-process hard cap on `jscall` detail records (emits `{"type":"jscall_overflow","reason":"max_records"}` upon overflow; `"0"` disables cap) |
+| `MOZ_DOM_JSCALL_MAX_FILE_BYTES` | `"536870912"` | Bytes | Per-process hard cap on `jscall` `.jsonl` file size (default 512 MB; emits `jscall_overflow` with `reason: "max_file_bytes"`) |
+| `MOZ_DOM_JSCALL_SOURCE` | `"0"` (`"1"` for `jscall`+) | `"1"` or URL CSV | Dump executed JS scripts (`script_<sha256>_<len>.js`) and dynamic `eval`/`Function` sources (`eval_<sha256>_<len>.js`). Use `"1"` for all scripts or `"app.js,turnstile"` to filter by URL substring |
+| `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION` | `"1"` (with `JSCALL_TRACE`) | `"1"` / `"0"` | Hook V8 `Isolate::Throw` to log all thrown exceptions (`type: "exception_throw"`, with `caught`, `error_name`, `message`, and structured `stack`), including probe exceptions swallowed by `try/catch` |
+| `MOZ_DOM_JSCALL_NATIVE` | `"0"` (`"1"` for `full`) | `"1"` / `"0"` | Emit WebIDL native method/constructor calls as `type: "native_call"` lines in `jscall/*.jsonl` (`ref_seq`, `args`, `return_value`) |
+| `MOZ_DOM_JSCALL_LIMIT` | `"0"` (unlimited) | Non-negative int | Maximum total `call_id` allocations per process |
+| `MOZ_DOM_JSCALL_OPCODE_TRACE` | `"0"` (`"1"` for `jscall-opcode`) | `"1"` / `"0"` | Enable V8 Ignition per-bytecode dispatch tracing |
+| `MOZ_DOM_JSCALL_OPCODE_URL` | `""` | URL CSV or `"*"` | Scope bytecode tracing to scripts matching URL substrings (e.g., `"challenge.js"`) |
+| `MOZ_DOM_JSCALL_OPCODE_LIMIT` | `"0"` | Non-negative int | Maximum bytecode trace records |
+
+#### (2) Core DOM Tracing (`run.jsonl`) & Value Serialization
+
+| Env Var | Default | Type / Range | Description |
+|---|---|---|---|
+| `MOZ_DOM_TRACE` | `"1"` | `"1"` / `"0"` | Core WebIDL property `get`/`set`, method `call`, `construct`/`get_constructor`, `promise_settle`, `iterate`, and named/indexed interceptor tracing |
+| `MOZ_DOM_TRACE_MAX_VALUE_BYTES` | `"16384"` | `256..16777216` | Max serialized UTF-8 byte budget per string/arg/object in `run.jsonl` (default 16 KB). Truncates safely on **valid UTF-8 codepoint boundaries**, appending `...` inside quotes and marking `"value_truncated": true, "value_total_bytes": N` |
+| `MOZ_DOM_TRACE_UNFILTER` | `""` (all exempted in `full`) | Member CSV | Exempt specific members from the default noisy-API blacklist (`requestAnimationFrame,cancelAnimationFrame,clearTimeout,clearInterval,getComputedStyle,scrollTo,scrollBy,getBoundingClientRect`) |
+| `MOZ_DOM_TRACE_ASYNC` | `"0"` (injected by MCP) | `"0"` / `"1"` | `"0"` = synchronous write-through; `"1"` = background thread async queue |
+| `MOZ_DOM_TRACE_LIMIT` | `"0"` (unlimited) | Non-negative int | Max `run.jsonl` records per process |
+| `MOZ_DOM_TRACE_GATE` | `""` | File path | Enable runtime gate file (toggled live via `set_trace_config(gate="open"|"close")`) |
+| `MOZ_DOM_TRACE_GATE_POLL_MS` | `"100"` | Milliseconds | Gate file polling interval |
+| `MOZ_DOM_TRACE_SELFTEST` | `"0"` | `"1"` / `"0"` | Write `<trace_root>/instrumented_interfaces.json` listing all instrumented WebIDL interfaces & members |
+| `MOZ_DOM_TRACE_OPERATORS` / `MOZ_DOM_TRACE_INTERNAL` | `"0"` (`"1"` in `full`) | `"1"` / `"0"` | Record `Reflect` / `Object` / `Intl` metaprogramming & internal hooks |
+
+#### (3) Network Capture (`http_packet/` & `websocket_*.jsonl`)
+
+| Env Var | Default | Type / Range | Description |
+|---|---|---|---|
+| `MOZ_DOM_HTTP_PACKET_TRACE` | `"0"` (`"1"` in `network`/`full`) | `"1"` / `"0"` | Enable Chromium `URLLoader` kernel-layer HTTP/HTTPS capture (`http_packet/index.jsonl`, `requests/`, `bodies/`) with renderer `origin_pid` & `origin_call_id` and zero CDP fingerprint |
+| `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES` | `"16777216"` (16 MB) | `256..16777216` | Max bytes stored per request/response body (MCP auto-decompresses gzip/br/deflate into `decompressedText`) |
+| `MOZ_DOM_HTTP_PACKET_CAPTURE_URL` | `""` (all URLs) | URL CSV | Filter captured HTTP packets by URL substrings |
+| `MOZ_DOM_WS_TRACE` | `"0"` (`"1"` in `network`/`full`) | `"1"` / `"0"` | Capture WebSocket handshakes (`websocket_handshake.jsonl`), frames (`websocket_frames.jsonl`), and renderer `ws_bind` call-site links |
+| `MOZ_DOM_WS_MAX_BYTES` | `"65536"` | Bytes | Max payload bytes stored per WebSocket frame |
+
+#### (4) Events, Storage, Cookies, Wasm & Entropy
+
+| Env Var | Default | Description |
+|---|---|---|
+| `MOZ_DOM_EVENT_TRACE_FULL` / `MOZ_DOM_EVENT_TRACE` | `"1"` for `dom`+ | DOM `event_dispatch`, `eventListenerAdds`, and `eventListenerCalls` (`event/trace_event_process_<pid>.jsonl`) |
+| `MOZ_DOM_STORAGE_TRACE` / `MOZ_DOM_STORAGE_IDB_TRACE` | `"1"` for `dom`+ | `localStorage`/`sessionStorage` (`getItem`/`setItem`/`removeItem`/`clear`/`key` with `origin_call_id` and old/new values) & IndexedDB two-phase transactions (`storage/trace_storage_process_<pid>.jsonl`) |
+| `MOZ_DOM_COOKIE_TRACE` | `"1"` for `dom`+ | `document.cookie` & HTTP `Set-Cookie` read/write tracing (`cookie/trace_cookie_process_<pid>.jsonl`) |
+| `MOZ_DOM_WASM_DUMP` / `MOZ_DOM_WASM_INSN` / `MOZ_DOM_WASM_CALL` | `"1"` for `wasm`/`full` | `.wasm` binary dumping (`wasm/wasm_<sha256>_<len>.wasm`), instruction tracing, and `js_to_wasm`/`wasm_to_js` cross-boundary calls (`wasm/trace_wasm_process_<pid>.jsonl`) |
+| `MOZ_DOM_WASM_DUMP_MAX` / `MOZ_DOM_WASM_DUMP_TOTAL` | `8MiB` / `128MiB` | Max single `.wasm` dump size & per-process cumulative `.wasm` quota |
+| `MOZ_DOM_ENTROPY_TRACE` | `"1"` for `full` | Deterministic replay entropy tracing (`Date.now`, `performance.now`, `Math.random`, `crypto.getRandomValues` full bytes SHA256+hex, `crypto.randomUUID` -> `entropy/trace_entropy_process_<pid>.jsonl`) |
+
+---
+
+## 3. Complete 21-Tool MCP Manual
+
+`session_id` is optional on most tools: when omitted, the single active `running` session (or most recently created session) is selected automatically. Pass `session_id` explicitly when running multiple sessions concurrently.
+
+### 3.1 Browser & Session Lifecycle (10 Tools)
+
+1. **`browser_start`** — Launch Chromium with trace env vars.
+   - Params: `url?`, `trace_profile?` (`minimal`/`dom`/`jscall`/`jscall-opcode`/`wasm`/`network`/`full` or `MOZ_DOM_*` map, default `"jscall"`), `headless?` (default `true`; set `false` for headed Metal GPU mode with `navigator.webdriver === false`), `extra_env?`, `extra_args?`, `timeout_s?` (default `60`).
+   - Returns: `{ session_id, trace_root, chrome_pid, devtools_ws, profile, env_applied, chrome_log }`.
+2. **`browser_navigate`** — Stealth CDP navigation (`Page.navigate` only; **never calls `Runtime.enable`**).
+   - Params: `url` (required), `wait_until?` (`"load" | "idle" | "none"`, default `"load"`), `timeout_ms?` (default `30000`), `session_id?`.
+3. **`eval_js`** — Evaluate a JS expression in the page context.
+   - Params: `expression` (required), `await_promise?` (default `false`), `return_by_value?` (default `true`), `timeout_ms?` (default `10000`), `session_id?`.
+4. **`wait_for`** — Event-driven polling wait (avoids blind sleeps).
+   - Params: `condition` (`{ new_records_of_type?, call_count_ge?, min_flow_count?, trace_idle_ms?, chrome_exit? }`), `timeout_ms?` (default `15000`), `session_id?`.
+5. **`set_trace_config`** — Toggle live gate (`gate: "open" | "close" | null`) or stage `profile` for the next `browser_start`.
+6. **`browser_status`** — Live liveness, `pid`, `current_url`, `uptime_s`, process-group `cpu_s` / `mem_bytes`, and `gate_open`.
+7. **`browser_stop`** — Send `SIGTERM` (flushing all JSCT slots and `call_aggregate` buckets via `atexit`), wait for file stabilization, and return per-channel file counts and `source_files`.
+8. **`list_sessions`** — List all running, stopped, and crashed sessions with `trace_root` and `url_history`.
+9. **`get_session_status`** — Per-file line counts, byte sizes, `source_files` inventory, and total `disk_bytes`.
+10. **`cleanup_session`** — Permanently delete a stopped session's disk directory (`session_id` required).
+
+### 3.2 Call Tree, Source & Multi-Channel Trace Querying (6 Tools)
+
+11. **`get_summary`** — Global session overview (**always start analysis here**).
+    - Params: `log?` (`"all" | "domtrace" | "jscall" | "cookie" | "storage" | "event" | "wasm" | "entropy"`), `session_id?`.
+    - Returns line/byte counts, `invalid_lines`, `type_histogram`, `pid_set`, `ts_range`, `call_stats.slowest`, and binary `.bin` slot pairing stats (`jsct`).
+12. **`get_call_tree`** — Render causal JS call trees with mounted DOM & HTTP side effects.
+    - Params: `pid?`, `format?` (`"text" | "json"`), `max_depth?` (default `6`, max `64`), `max_nodes?` (default `200`, max `2000`), `min_duration_us?`, `focus?`, `root_call_id?`, `include?` (`{ dom, http, exceptions }`).
+13. **`get_call_detail`** — Deep-dive into a single `(pid, call_id)` node with parent, top 50 children, mounted `effects.records`, triggered HTTP `flows`, binary `slots` (`opcode`/`pc`), and `source_context` (auto-trimmed for obfuscated whitespace padding).
+14. **`get_func_dict`** — Query function-level `func_id` dictionary (`name`, `url`, 1-based `line`, 0-based `column`, 64-bit `key = (script_id << 32) | func_offset`).
+15. **`get_script_source`** — Read dumped `script_*.js` or `eval_*.js` files by `sha256`, `func_id`, or `url_contains`, with `line_range`, `max_bytes`, and `trim_leading_whitespace`.
+16. **`get_records`** — Cursor-paginated streaming filter across any `.jsonl` channel (`domtrace`, `jscall`, `cookie`, `storage`, `event`, `wasm`, `entropy`).
+    - Supports `filters`: `{ type, interface, member, origin_call_id, pid, url_contains, since_seq, text }`.
+    - **`mode`**: `"compact"` (default) vs `"raw"` (**use `"mode": "raw"` for full unclipped values, arguments, and complete stacks**).
+
+### 3.3 Network, WebSocket & WebAssembly Tools (5 Tools)
+
+17. **`get_http_flows`** — Filter HTTP/HTTPS flows (`url_contains`, `method`, `status`, `from_cache`, `from_service_worker`, `origin_call_id`; `backend: "urlloader" | "cdp"`).
+18. **`get_request_detail`** — Inspect full headers, POST body, SHA256, raw/base64 response body, and auto-decompressed `decompressedText` (gzip/br/deflate) by `request_key`.
+19. **`get_websocket_handshakes`** — Inspect WebSocket upgrade URLs, statuses, and headers.
+20. **`get_websocket_frames`** — Filter WebSocket frames by `url_contains`, `direction` (`send`/`recv`), and `opcode`, returning base64 `payload_b64`.
+21. **`get_wasm`** — Inspect dumped `.wasm` modules (`what: "modules"`), compile metadata (`"meta"`), JS↔Wasm cross-boundary calls (`"calls"`), or instructions (`"insns"`).
+
+---
+
+## 4. Recommended Agent Reverse-Engineering Workflow
+
+1. **High-Fidelity Capture**:
+   - Launch with `browser_start(url="...", trace_profile="full", headless=false)` for real Metal GPU, `navigator.webdriver === false`, 16 MB auto-decompressed HTTP capture, entropy recording, caught-exception logging, and function-level call trees.
+   - Wait cleanly with `wait_for(condition={"min_flow_count": 5, "trace_idle_ms": 2000})`, then finalize logs with `browser_stop()`.
+2. **Top-Down Signature / Encryption Entry Discovery**:
+   - Call `get_summary()` to inspect `pid_set` and channel distributions.
+   - Call `get_http_flows(filters={"url_contains": "/api/"})` to locate target requests and grab `origin_pid`, `origin_call_id`, and `request_key`.
+   - Call `get_request_detail(request_key="...")` to inspect the full request/response baseline.
+   - Call `get_call_detail(pid=origin_pid, call_id=origin_call_id)` or `get_call_tree(pid=origin_pid, root_call_id=origin_call_id)` to jump straight to the initiating JS function, line number, source context, and every DOM/Storage/Entropy read along that call chain.
+3. **Probing Obfuscated VMs & Environment Traps**:
+   - Swallowed probe exceptions: `get_records(log="jscall", filters={"type": ["exception_throw"]}, mode="raw")`.
+   - Dynamic `eval` payloads: `get_records(log="jscall", filters={"type": ["eval_call"]}, mode="raw")`.
+   - Fingerprint surfaces (CSS/WebGL/Canvas/WebRTC): `get_records(log="domtrace", filters={"interface": "CSSStyleDeclaration"}, mode="raw")`.
+   - Hot-loop inspection: `get_records(log="jscall", filters={"type": ["call_aggregate"]}, mode="raw")`. If you need deeper per-call visibility inside a hot VM dispatcher, re-capture with `extra_env: {"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}` (or `"0"` to disable folding).
+
+---
+
+## 5. Changelog
+
+### `v0.2.0` (2026-12-01, Chromium `149.0.7796.0` arm64)
+- **Release Archive**: `TraceChromium-v0.2.0-149.0.7796.0-arm64-mac.zip`
+- **Highlights**:
+  1. **Function-Level `func_id` Dictionary**: `.dict.jsonl` now keys on `SharedFunctionInfo` (`(script_id << 32) | func_offset`), giving every function inside a script its own `func_id`, name, 1-based line, and 0-based column.
+  2. **Hot-Loop Sliding Aggregation (`call_aggregate`) & Overflow Circuit Breaker (`jscall_overflow`)**: Non-root calls beyond `MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT` (default 320) fold into statistical aggregates while preserving all top-level roots and transparently attaching inner side effects to the nearest recorded ancestor `call_id` (verified on Cloudflare Turnstile: `jscall` size dropped from 8.2 GB to 146 MB with `depth_mismatches=0`, `unresolved_effects=0`, `domtrace` `no_js_frame=0`).
+  3. **UTF-8 Codepoint-Safe Truncation**: Fixed multibyte truncation boundaries in `MOZ_DOM_TRACE_MAX_VALUE_BYTES` (`bad_utf8=0, bad_json=0` across all channels).
+  4. **V8 Named/Indexed Interceptors & Host Object/Collection Expansion**: Restored real interface names (e.g., `CSSStyleDeclaration`), expanded scalar fields on `Location`/`DOMRect`/`TextMetrics`/`RTCIceCandidate`/`PerformanceEntry`/`Screen`/`ValidityState`, added `entriesSnapshot` to DOM collections, and removed redundant `valueJson`.
+  5. **Exceptions, Storage & Channel Completeness**: Enabled `exception_throw` (with `caught: true` and structured stacks) by default; fixed `storageOps` recording and `origin_call_id` attachment; pre-created `wasm/` and `websocket_*.jsonl`; added `instrumented_interfaces.json` self-test inventory.
+  6. **MCP Server `0.2.0` & Companion Skill**: Fixed stack overflow in `get_call_tree` on 280k+ node trees, balanced multi-process node budgets, documented all `extra_env` knobs in tool schemas, and bundled the unified `tracechrome-js-reverse` Agent Skill.
+
+### `v0.1.0` (Tag: `macos-arm64-149.0.7796.0`)
+- Initial release: unified Streamable HTTP & stdio transports in `trace-mcp-ts` with 21 MCP tools and the initial Chromium `149.0.7796.0` tracing kernel.
