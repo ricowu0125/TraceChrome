@@ -1,8 +1,8 @@
-# 风控与验证码通用架构防坑速查表（去历史值偏置版）
+# Web 客户端运行时与安全机制架构速查表（去历史值偏置版）
 
 > **核心原则（第一性原理）**：
-> 本文**不提供**任何历史字段值、历史 UA/WebGL 参数表、历史 payload 长度或单站旧版协议写法。所有进入 `code.js` / `test.py` 的值与请求面**必须**来自当前 TraceChrome 实采证据（`http_packet` → `origin_pid` / `origin_call_id` → `get_call_tree` / `get_call_detail` → `domtrace` / `cookie` / `storage` / `entropy` / `exception_throw`）。
-> 本文仅用于在通用闭环中**快速避开 6 类经典架构盲区**（多进程 iframe 隔离、多层验收误判、同轮绑定、传输层指纹等），默认按需速览即可。
+> 本文面向 Web 安全研究与运行时技术分析，**不提供**任何历史字段值、历史 UA/WebGL 参数表、历史 payload 长度或单站旧版协议写法。所有进入 `code.js` / `test.py` 的值与请求面**必须**来自当前 TraceChrome 实采证据（`http_packet` → `origin_pid` / `origin_call_id` → `get_call_tree` / `get_call_detail` → `domtrace` / `cookie` / `storage` / `entropy` / `exception_throw`）。
+> 本文仅用于在通用闭环中**快速避开 6 类经典运行时架构盲区**（多进程 iframe 隔离、多层验证口径、同轮绑定、传输层一致性等），默认按需速览即可。
 
 ---
 
@@ -23,7 +23,7 @@
 - **双阶段状态机**：首包（常见 412 / 403 / 202）返回当轮动态 `<meta>` / `<script>` / `eval` 载荷，执行后写入动态 Cookie 或风控 Header 并触发重载或二次请求。
 - **当轮新鲜度硬约束**：首包 HTML、动态外链脚本、`<meta content>`、seed 与下发 Cookie 强绑定同一轮会话；**严禁复用历史 trace 中的 Cookie、脚本或 payload**。
 - **关键宿主观测面**：重点通过 `get_records(log="domtrace", mode="raw")` 与 `get_records(log="jscall", filters={"type": ["eval_call", "exception_throw"]}, mode="raw")` 核对 `document.scripts`、`meta` 读取、动态 `eval`、Worker 通信、`localStorage`/`cookie` 写入与被 `try/catch` 吞掉的探测异常。
-- **不要逆向拟合不透明密文**：遇到二进制 body 或长数组（如 `sensor_data` / `/tl` payload），严禁逐字节猜测或进入 VMP/opcode 插装；遵守 `references/workflow-payload-evidence-gate.md`，只通过外部宿主 API 读取面与完整请求面 diff 推进。
+- **不要对不透明密文做逐字节拟合**：遇到二进制 body 或长数组（如 `sensor_data` / `/tl` payload），严禁逐字节猜测或进入 VMP/opcode 插装；遵守 `references/workflow-payload-evidence-gate.md`，只通过外部宿主 API 读取面与完整请求面 diff 推进。
 
 ---
 

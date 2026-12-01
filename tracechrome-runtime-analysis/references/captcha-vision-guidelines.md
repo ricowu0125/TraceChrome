@@ -70,7 +70,7 @@ Click the requested objects in order.
 Select grid cells matching the prompt.
 ```
 
-不要要求模型生成 token、proof、签名、Cookie 或绕过策略。
+不要要求模型生成 token、proof、签名、Cookie 或安全策略判断结论。
 
 ## 旋转题
 

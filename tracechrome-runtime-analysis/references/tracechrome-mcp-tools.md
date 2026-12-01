@@ -52,7 +52,7 @@
   }
   ```
   - `headless: false`：不传 `--headless`，开启真实硬件 GPU，且 **`navigator.webdriver === false`**。
-  - `headless: true`：后台静默运行（附加 `--headless --disable-gpu`），仅适合无反爬/简单签名页面。
+  - `headless: true`：后台静默运行（附加 `--headless --disable-gpu`），仅适合常规轻量页面或简单签名脚本。
 - **7 档 `trace_profile`**：
   - `minimal`：仅 DOM `get`/`set`
   - `dom`：DOM + event + storage + cookie
@@ -96,7 +96,7 @@
    - `get_call_tree(pid=origin_pid, root_call_id=origin_call_id, max_depth=8, format="text")`：展开局部调用子树。
 2. 需要阅读完整目标脚本或动态 `eval` 源码：
    - 先用 `get_func_dict(pid=..., url_contains="...")` 查 `func_id` 与函数名/行列号；
-   - 再用 `get_script_source(func_id=..., line_range=[1, 200], trim_leading_whitespace=true)` 分片读取（自动剥离反爬脚本头部的百万空格填充）。
+   - 再用 `get_script_source(func_id=..., line_range=[1, 200], trim_leading_whitespace=true)` 分片读取（自动剥离混淆脚本头部的百万空格填充）。
 
 ### 第 4 步：提取真实浏览器 DOM/BOM 与状态真值
 在将任何环境项写入 `code.js` 前，用 `get_records(..., mode="raw")` 精确复取原始字段（`compact` 模式仅用于浏览导航，不可直接拿截断值写代码）：

@@ -6,7 +6,7 @@
 
 <a id="chinese"></a>
 
-TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
+TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱运行时分析的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
 
 编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.2.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0) 下载。
 
@@ -17,7 +17,7 @@ TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Appl
 | 路径 | 作用 |
 |---|---|
 | `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（提供 21 个工具：启动/停止浏览器、CDP 导航、`eval_js`、调用树/DOM/熵/网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
-| `tracechrome-js-reverse/` | 配套的 JS 逆向与补环境 Agent Skill（整合 TraceChrome MCP 21 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 代理探测、21 份标准 DOM/BOM 语义卡、通用风控/验证码架构防坑速查表与证据门禁） |
+| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 21 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、21 份标准 DOM/BOM 语义卡、通用客户端运行时架构速查表与证据门禁） |
 | `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
 
 ---
@@ -95,39 +95,39 @@ claude mcp add --transport http trace http://127.0.0.1:60148/mcp
 grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 ```
 
-### 5. 安装配套逆向 Skill（`tracechrome-js-reverse`）
+### 5. 安装配套运行时分析 Skill（`tracechrome-runtime-analysis`）
 
-本仓库内置了与 TraceChrome MCP 深度整合的逆向补环境 Skill（位于 `tracechrome-js-reverse/`），包含：
-- **TraceChrome MCP 21 工具取证工作流**：`browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`，把内核追踪真值直接接入补环境闭环；
-- **Node 本地代理探测闭环**：内置修复版 `assets/rtproxy.js`（支持 `proxylog.jsonl` 结构化落盘、Symbol 安全序列化、WeakMap 版 `fun_to_native` 防 `Object.getOwnPropertySymbols` 泄露）与 `assets/native_to_string.js` / `assets/node-v8-undetectable-addon/` / `scripts/trace_query.py`；
-- **通用架构速查与质量门禁**：21 份标准 Web API / DOM / BOM 语义卡（`references/env-objects/`）、1 份去历史值偏置的 6 类风控与验证码通用架构防坑速查表（`references/anti-bot-patterns.md`，专为强基础模型 + 高精度 Trace 设计，避免单站旧攻略误导），以及反假完成、反 VMP 内部插装、目标输出优先等硬约束。
+本仓库内置了面向 Web 安全研究、与 TraceChrome MCP 深度整合的浏览器运行时分析 Skill（位于 `tracechrome-runtime-analysis/`），包含：
+- **TraceChrome MCP 21 工具取证工作流**：`browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`，把内核追踪真值直接接入宿主兼容分析闭环；
+- **Node 本地宿主观测闭环**：内置修复版 `assets/rtproxy.js`（支持 `proxylog.jsonl` 结构化落盘、Symbol 安全序列化、WeakMap 版 `fun_to_native` 防 `Object.getOwnPropertySymbols` 泄露）与 `assets/native_to_string.js` / `assets/node-v8-undetectable-addon/` / `scripts/trace_query.py`；
+- **标准规范卡与质量门禁**：21 份标准 Web API / DOM / BOM 语义卡（`references/env-objects/`）、1 份去历史值偏置的 6 类客户端运行时架构速查表（`references/runtime-architecture-patterns.md`，专为强基础模型 + 高精度 Trace 设计，避免单站旧经验误导），以及严格证据链、禁止 VMP 内部插装等工程规范。
 
-根据你使用的 Agent 客户端，将 `tracechrome-js-reverse/` 复制或软链接到对应 Skills 目录即可自动发现：
+根据你使用的 Agent 客户端，将 `tracechrome-runtime-analysis/` 复制或软链接到对应 Skills 目录即可自动发现：
 
 ```bash
 # 1. Antigravity（全局生效）
 mkdir -p ~/.gemini/config/skills
-cp -R ./tracechrome-js-reverse ~/.gemini/config/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.gemini/config/skills/tracechrome-runtime-analysis
 
 # 2. Grok CLI（全局生效）
 mkdir -p ~/.grok/skills
-cp -R ./tracechrome-js-reverse ~/.grok/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.grok/skills/tracechrome-runtime-analysis
 
 # 3. Claude Code（全局生效）
 mkdir -p ~/.claude/skills
-cp -R ./tracechrome-js-reverse ~/.claude/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.claude/skills/tracechrome-runtime-analysis
 
 # 4. Codex CLI（全局生效）
 mkdir -p ~/.codex/skills
-cp -R ./tracechrome-js-reverse ~/.codex/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.codex/skills/tracechrome-runtime-analysis
 
 # 5. 仅在当前项目生效（Workspace 级）
 mkdir -p ./.agents/skills
-cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analysis
 ```
 
-> **使用方式**：安装完成后重启或新开会话，在对话中直接要求 Agent 使用 `tracechrome-js-reverse` Skill 配合 TraceChrome MCP 分析目标站点（例如：“用 `tracechrome-js-reverse` 配合 TraceChrome MCP 分析 `<目标 URL>` 的加密签名并补出可运行的 Node `code.js` 和 `test.py`”）。
-> **注意**：TraceChrome MCP 的详细参数说明与 `extra_env` 调优已在 Skill 内的 `references/tracechrome-mcp-tools.md` 中同步对齐，无需手工配置外部抓包代理。
+> **使用方式**：安装完成后重启或新开会话，在对话中直接要求 Agent 使用 `tracechrome-runtime-analysis` Skill 配合 TraceChrome MCP 分析目标页面（例如：“用 `tracechrome-runtime-analysis` 配合 TraceChrome MCP 分析 `<目标 URL>` 的客户端脚本执行链与宿主 API 依赖，并构建可独立验证的 Node `code.js` 和 `test.py`”）。
+> **注意**：TraceChrome MCP 的详细参数说明与 `extra_env` 调优已在 Skill 内的 `references/tracechrome-mcp-tools.md` 中同步对齐，无需手工配置外部代理。
 
 ---
 
@@ -146,11 +146,11 @@ cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
 |---|---|---|
 | `minimal` | 仅观察 DOM 属性读写基线 | `MOZ_DOM_TRACE=1`（仅写 `run.jsonl` 的 `get`/`set`/`call`/`construct`） |
 | `dom` | DOM + 事件 + 存储 + Cookie | `minimal` + `MOZ_DOM_EVENT_TRACE_FULL=1` + `MOZ_DOM_STORAGE_TRACE=1` + `MOZ_DOM_STORAGE_IDB_TRACE=1` + `MOZ_DOM_COOKIE_TRACE=1` |
-| `jscall`（**默认**） | 常规脚本逆向与调用树因果分析 | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1`（产出 `jscall/*.jsonl`、`*.bin`、`*.dict.jsonl` 及 `script_*.js`/`eval_*.js` 源码落盘） |
-| `jscall-opcode` | V8 字节码单步级深度逆向 | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1`（逐条字节码派发落盘，体积巨大，建议配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定目标脚本 URL） |
+| `jscall`（**默认**） | 常规脚本行为分析与调用树因果追踪 | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1`（产出 `jscall/*.jsonl`、`*.bin`、`*.dict.jsonl` 及 `script_*.js`/`eval_*.js` 源码落盘） |
+| `jscall-opcode` | V8 字节码单步级深度追踪 | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1`（逐条字节码派发落盘，体积巨大，建议配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定目标脚本 URL） |
 | `wasm` | WebAssembly 模块与跨界调用分析 | `jscall` + `MOZ_DOM_WASM_DUMP=1` + `MOZ_DOM_WASM_INSN=1` + `MOZ_DOM_WASM_CALL=1`（落盘 `.wasm` 二进制、编译元信息、指令与 JS↔Wasm 互调） |
 | `network` | 网络请求与 JS 调用点关联抓包 | `jscall` + `MOZ_DOM_HTTP_PACKET_TRACE=1` + `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES=16777216` + `MOZ_DOM_WS_TRACE=1`（内核 URLLoader 直写，带 `origin_call_id` 与 gzip/br/deflate 自动解压） |
-| `full` | 强风控/反爬/指纹沙箱全量采集（推荐验收档） | 开启除逐字节码外的**全部通道**：`dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1`（时间/随机数/UUID 熵源）+ `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1`（含被 `try/catch` 吞掉的异常）+ `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER`（豁免全部高频 API 黑名单） |
+| `full` | 复杂安全机制/遥测/沙箱全量采集（推荐档） | 开启除逐字节码外的**全部通道**：`dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1`（时间/随机数/UUID 熵源）+ `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1`（含被 `try/catch` 吞掉的异常）+ `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER`（豁免全部高频 API 黑名单） |
 
 ---
 
@@ -334,7 +334,7 @@ cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
   - `url_contains`（`string`，可选）：按脚本文件名或内容子串匹配；
   - `line_range`（`[start_line, end_line]`，1-based 闭区间，可选）：按行分页读取；
   - `max_bytes`（`integer`，默认 `65536`）：单次最大返回字节数；
-  - `trim_leading_whitespace`（`boolean`，默认 `false`）：设为 `true` 自动剥离反爬脚本头部的百万空格填充并返回 `leading_whitespace_trimmed_bytes`。
+  - `trim_leading_whitespace`（`boolean`，默认 `false`）：设为 `true` 自动剥离混淆脚本头部的百万空格填充并返回 `leading_whitespace_trimmed_bytes`。
 
 #### ⑯ `get_records` —— 多通道原始 `.jsonl` 流式过滤与游标分页
 - **参数**：
@@ -386,9 +386,9 @@ cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
 
 ---
 
-## 四、Agent 逆向分析最佳实践工作流
+## 四、Agent 运行时分析最佳实践工作流
 
-1. **强风控/反爬站点采集起手式**：
+1. **高保真全量采集起手式**：
    - 使用 `browser_start(url="...", trace_profile="full", headless=false)` 启动有头全量会话（同时具备真实 Metal GPU、`navigator.webdriver === false`、16MB 网络抓包自动解压、熵源录制、异常捕获与函数级调用树）。
    - 用 `wait_for(condition={"min_flow_count": 5, "trace_idle_ms": 2000})` 等待核心脚本与网络请求落盘，然后调用 `browser_stop` 收口日志。
 2. **自顶向下定位加密/签名入口**：
@@ -429,7 +429,7 @@ cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
   <a href="#chinese">中文</a> | <strong><a href="#english">English</a></strong>
 </p>
 
-TraceChrome is a macOS Apple Silicon browser distribution (`Chromium.app`) engineered for kernel-level browser behavior tracing and high-fidelity JavaScript sandbox reverse engineering, paired with a pure-Node MCP server (`trace-mcp-ts`) supporting both Streamable HTTP and stdio transports.
+TraceChrome is a macOS Apple Silicon browser distribution (`Chromium.app`) engineered for kernel-level browser behavior tracing, Web security research, and high-fidelity JavaScript runtime analysis, paired with a pure-Node MCP server (`trace-mcp-ts`) supporting both Streamable HTTP and stdio transports.
 
 Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0).
 
@@ -439,8 +439,8 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Ch
 
 | Path | Description |
 |---|---|
-| `trace-mcp-ts/` | Core MCP server with dual Streamable HTTP & stdio transports (21 tools covering browser lifecycle, stealth CDP navigation, `eval_js`, causal call trees, DOM/BOM, entropy, HTTP/WebSocket, and Wasm trace inspection; HTTP daemon entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-js-reverse/` | Companion Agent Skill for JS reverse engineering and Node environment emulation (integrating the 21-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` proxy logger, 21 standard DOM/BOM spec cards, a de-biased universal anti-bot/captcha architecture cheatsheet, and strict evidence gates) |
+| `trace-mcp-ts/` | Core MCP server with dual Streamable HTTP & stdio transports (21 tools covering browser lifecycle, minimal CDP navigation, `eval_js`, causal call trees, DOM/BOM, entropy, HTTP/WebSocket, and Wasm trace inspection; HTTP daemon entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
+| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 21-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` host observer, 21 standard DOM/BOM spec cards, a de-biased client-runtime architecture cheatsheet, and strict evidence gates) |
 | `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 21-tool MCP manual |
 
 ---
@@ -518,39 +518,39 @@ claude mcp add --transport http trace http://127.0.0.1:60148/mcp
 grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 ```
 
-### 1.5 Install the Companion Reverse-Engineering Skill (`tracechrome-js-reverse`)
+### 1.5 Install the Companion Runtime-Analysis Skill (`tracechrome-runtime-analysis`)
 
-This repository ships a dedicated JS reverse-engineering & Node environment-emulation Skill in `tracechrome-js-reverse/`, providing:
-- **21-Tool TraceChrome MCP Forensics Workflow**: `browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`, turning real Chromium kernel traces directly into actionable emulation ground truth.
-- **Local Node Proxy Probing Loop**: Ships a fixed `assets/rtproxy.js` (structured `proxylog.jsonl` output, Symbol-safe serialization, WeakMap-based `fun_to_native` preventing `Object.getOwnPropertySymbols` leaks), plus `assets/native_to_string.js`, `assets/node-v8-undetectable-addon/`, and `scripts/trace_query.py`.
-- **Standard Spec Cards & Architecture Guardrails**: 21 standard Web API / DOM / BOM spec cards (`references/env-objects/`), a single lean de-biased anti-bot/captcha architecture cheatsheet (`references/anti-bot-patterns.md` — designed for strong base models + high-precision traces without stale site-specific values), and strict anti-fake-completion & anti-VMP-instrumentation guardrails.
+This repository ships a dedicated Web security research & browser runtime-analysis Skill in `tracechrome-runtime-analysis/`, providing:
+- **21-Tool TraceChrome MCP Forensics Workflow**: `browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`, turning real Chromium kernel traces directly into actionable host-compatibility ground truth.
+- **Local Node Host Observation Loop**: Ships a fixed `assets/rtproxy.js` (structured `proxylog.jsonl` output, Symbol-safe serialization, WeakMap-based `fun_to_native` preventing `Object.getOwnPropertySymbols` leaks), plus `assets/native_to_string.js`, `assets/node-v8-undetectable-addon/`, and `scripts/trace_query.py`.
+- **Standard Spec Cards & Architecture Guardrails**: 21 standard Web API / DOM / BOM spec cards (`references/env-objects/`), a single lean de-biased client-runtime architecture cheatsheet (`references/runtime-architecture-patterns.md` — designed for strong base models + high-precision traces without stale site-specific values), and strict evidence & no-VM-instrumentation guardrails.
 
-Copy or symlink `tracechrome-js-reverse/` into your Agent's skills directory:
+Copy or symlink `tracechrome-runtime-analysis/` into your Agent's skills directory:
 
 ```bash
 # 1. Antigravity (global)
 mkdir -p ~/.gemini/config/skills
-cp -R ./tracechrome-js-reverse ~/.gemini/config/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.gemini/config/skills/tracechrome-runtime-analysis
 
 # 2. Grok CLI (global)
 mkdir -p ~/.grok/skills
-cp -R ./tracechrome-js-reverse ~/.grok/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.grok/skills/tracechrome-runtime-analysis
 
 # 3. Claude Code (global)
 mkdir -p ~/.claude/skills
-cp -R ./tracechrome-js-reverse ~/.claude/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.claude/skills/tracechrome-runtime-analysis
 
 # 4. Codex CLI (global)
 mkdir -p ~/.codex/skills
-cp -R ./tracechrome-js-reverse ~/.codex/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ~/.codex/skills/tracechrome-runtime-analysis
 
 # 5. Workspace-scoped only
 mkdir -p ./.agents/skills
-cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
+cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analysis
 ```
 
-> **Usage**: Start a new session and ask your Agent to use the `tracechrome-js-reverse` skill together with TraceChrome MCP to analyze a target URL and build a standalone Node `code.js` + `test.py`.
-> **Note**: Full TraceChrome MCP parameters and `extra_env` tuning are synchronized inside `tracechrome-js-reverse/references/tracechrome-mcp-tools.md` — no external MITM proxy setup is needed.
+> **Usage**: Start a new session and ask your Agent to use the `tracechrome-runtime-analysis` skill together with TraceChrome MCP to analyze a target page's JS execution chain and build a standalone Node `code.js` + `test.py`.
+> **Note**: Full TraceChrome MCP parameters and `extra_env` tuning are synchronized inside `tracechrome-runtime-analysis/references/tracechrome-mcp-tools.md` — no external proxy setup is needed.
 
 ---
 
@@ -569,11 +569,11 @@ Pass `trace_profile` when calling `browser_start` (or `set_trace_config`) to sel
 |---|---|---|
 | `minimal` | Baseline DOM property reads/writes only | `MOZ_DOM_TRACE=1` (`run.jsonl` `get`/`set`/`call`/`construct` only) |
 | `dom` | DOM + Events + Storage + Cookies | `minimal` + `MOZ_DOM_EVENT_TRACE_FULL=1` + `MOZ_DOM_STORAGE_TRACE=1` + `MOZ_DOM_STORAGE_IDB_TRACE=1` + `MOZ_DOM_COOKIE_TRACE=1` |
-| `jscall` (**default**) | General JS reverse engineering & call-tree causality | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1` (writes `jscall/*.jsonl`, `*.bin`, `*.dict.jsonl`, and `script_*.js`/`eval_*.js` sources) |
+| `jscall` (**default**) | General JS execution analysis & call-tree causality | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1` (writes `jscall/*.jsonl`, `*.bin`, `*.dict.jsonl`, and `script_*.js`/`eval_*.js` sources) |
 | `jscall-opcode` | V8 bytecode-level single-step tracing | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1` (very large output; pair with `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` to scope to target script URLs) |
 | `wasm` | WebAssembly module dumping & JS↔Wasm boundary calls | `jscall` + `MOZ_DOM_WASM_DUMP=1` + `MOZ_DOM_WASM_INSN=1` + `MOZ_DOM_WASM_CALL=1` (dumps `.wasm` binaries, metadata, instructions, and cross-boundary calls) |
 | `network` | Kernel-level HTTP/WS capture linked to JS `origin_call_id` | `jscall` + `MOZ_DOM_HTTP_PACKET_TRACE=1` + `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES=16777216` + `MOZ_DOM_WS_TRACE=1` (direct `URLLoader` capture with auto gzip/br/deflate decompression) |
-| `full` | High-security anti-bot / fingerprint / Turnstile full capture (recommended) | Enables **all channels except per-opcode**: `dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1` (time/RNG/UUID entropy) + `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1` (captures swallowed `try/catch` exceptions) + `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER` (disables high-frequency API blacklist) |
+| `full` | Full-channel Web security research & sandbox telemetry capture (recommended) | Enables **all channels except per-opcode**: `dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1` (time/RNG/UUID entropy) + `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1` (captures swallowed `try/catch` exceptions) + `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER` (disables high-frequency API blacklist) |
 
 ### 2.2 Complete `extra_env` Whitelist Reference
 
@@ -641,7 +641,7 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 1. **`browser_start`** — Launch Chromium with trace env vars.
    - Params: `url?`, `trace_profile?` (`minimal`/`dom`/`jscall`/`jscall-opcode`/`wasm`/`network`/`full` or `MOZ_DOM_*` map, default `"jscall"`), `headless?` (default `true`; set `false` for headed Metal GPU mode with `navigator.webdriver === false`), `extra_env?`, `extra_args?`, `timeout_s?` (default `60`).
    - Returns: `{ session_id, trace_root, chrome_pid, devtools_ws, profile, env_applied, chrome_log }`.
-2. **`browser_navigate`** — Stealth CDP navigation (`Page.navigate` only; **never calls `Runtime.enable`**).
+2. **`browser_navigate`** — Minimal-footprint CDP navigation (`Page.navigate` only; **never calls `Runtime.enable`**).
    - Params: `url` (required), `wait_until?` (`"load" | "idle" | "none"`, default `"load"`), `timeout_ms?` (default `30000`), `session_id?`.
 3. **`eval_js`** — Evaluate a JS expression in the page context.
    - Params: `expression` (required), `await_promise?` (default `false`), `return_by_value?` (default `true`), `timeout_ms?` (default `10000`), `session_id?`.
@@ -678,7 +678,7 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 
 ---
 
-## 4. Recommended Agent Reverse-Engineering Workflow
+## 4. Recommended Agent Runtime-Analysis Workflow
 
 1. **High-Fidelity Capture**:
    - Launch with `browser_start(url="...", trace_profile="full", headless=false)` for real Metal GPU, `navigator.webdriver === false`, 16 MB auto-decompressed HTTP capture, entropy recording, caught-exception logging, and function-level call trees.
@@ -706,7 +706,7 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
   3. **UTF-8 Codepoint-Safe Truncation**: Fixed multibyte truncation boundaries in `MOZ_DOM_TRACE_MAX_VALUE_BYTES` (`bad_utf8=0, bad_json=0` across all channels).
   4. **V8 Named/Indexed Interceptors & Host Object/Collection Expansion**: Restored real interface names (e.g., `CSSStyleDeclaration`), expanded scalar fields on `Location`/`DOMRect`/`TextMetrics`/`RTCIceCandidate`/`PerformanceEntry`/`Screen`/`ValidityState`, added `entriesSnapshot` to DOM collections, and removed redundant `valueJson`.
   5. **Exceptions, Storage & Channel Completeness**: Enabled `exception_throw` (with `caught: true` and structured stacks) by default; fixed `storageOps` recording and `origin_call_id` attachment; pre-created `wasm/` and `websocket_*.jsonl`; added `instrumented_interfaces.json` self-test inventory.
-  6. **MCP Server `0.2.0` & Companion Skill**: Fixed stack overflow in `get_call_tree` on 280k+ node trees, balanced multi-process node budgets, documented all `extra_env` knobs in tool schemas, and bundled the unified `tracechrome-js-reverse` Agent Skill.
+  6. **MCP Server `0.2.0` & Companion Skill**: Fixed stack overflow in `get_call_tree` on 280k+ node trees, balanced multi-process node budgets, documented all `extra_env` knobs in tool schemas, and bundled the unified `tracechrome-runtime-analysis` Agent Skill.
 
 ### `v0.1.0` (Tag: `macos-arm64-149.0.7796.0`)
 - Initial release: unified Streamable HTTP & stdio transports in `trace-mcp-ts` with 21 MCP tools and the initial Chromium `149.0.7796.0` tracing kernel.

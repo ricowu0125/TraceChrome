@@ -1,7 +1,7 @@
 "use strict";
 
 /**
- * TraceChrome JS Reverse — 只读 Node 补环境轻量代理底座 (assets/rtproxy.js)
+ * TraceChrome Runtime Analysis — 只读 Node 宿主环境观测代理底座 (assets/rtproxy.js)
  *
  * 能力：
  *  1. proxylog.jsonl：每次 Node 启动自动覆盖清空，严格递增 seq 追加原始代理事件；

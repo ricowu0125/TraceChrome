@@ -1,23 +1,23 @@
 ---
-name: tracechrome-js-reverse
+name: tracechrome-runtime-analysis
 description: >-
-  JS 风控逆向补环境与全链路复现技能（TraceChrome MCP + Node 补环境闭环）。
-  用于签名/加密/指纹参数（h5st、a_bogus、sensor_data 等）、各类验证码（滑块、旋转、点选、宫格、行为、Turnstile/reCAPTCHA）、
-  验证码+签名混合链、登录态业务流与 WebSocket 协议复现。
+  面向 Web 安全研究与浏览器运行时分析的技术技能（TraceChrome MCP + Node 宿主兼容闭环）。
+  用于分析客户端脚本执行链、请求签名与设备遥测参数（如 h5st、a_bogus、sensor_data 等）、
+  各类前端人机校验交互流、组合校验与签名链、登录态协议流以及 WebSocket 长连接协议。
   通过 TraceChrome MCP 21 个工具（browser_start/wait_for/get_summary/get_call_tree/get_call_detail/get_http_flows/get_request_detail/get_records/get_wasm）
-  采集并分析真实 Chromium 浏览器全量证据，再在本地 Node 中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 无痕 toString 保护）
-  迭代收敛到可独立运行的 code.js（或 runtime/*.code.js）、test.py、param_info.md 与 补环境进展清单.md。
+  采集并分析真实 Chromium 浏览器内核执行证据，再在本地 Node 沙箱中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 原生 toString 保护）
+  迭代收敛到可独立验证的 code.js（或 runtime/*.code.js）、test.py、param_info.md 与 补环境进展清单.md。
 ---
 
-# Skill: TraceChrome JS 风控逆向与 Node 补环境
+# Skill: TraceChrome 浏览器运行时分析与 Node 宿主兼容复现
 
-本 skill 将 **TraceChrome MCP（Chromium 内核级全量取证层）** 与 **本地 Node 补环境闭环（`assets/rtproxy.js` + `code.js` + `test.py`）** 深度结合，覆盖 5 类风控逆向任务：
+本 skill 面向 **Web 安全研究与客户端运行时技术分析**，将 **TraceChrome MCP（Chromium 内核级执行追踪层）** 与 **本地 Node 宿主兼容闭环（`assets/rtproxy.js` + `code.js` + `test.py`）** 结合，聚焦脚本执行因果链、DOM/BOM 规范兼容与协议级可复现验证，覆盖 5 类技术研究场景：
 
-- `signature`：签名、加密、指纹参数（如 `h5st`、`a_bogus`、`black_box`、`sensor_data`）
-- `captcha`：验证码与挑战（Turnstile、reCAPTCHA、滑块、旋转、点选、九宫格、行为验证、`vt`/`ticket`/`validate`）
-- `hybrid`：验证码通过凭证 + 签名/加密参数组合链（如 JCAP `vt` + `h5st`）
-- `full_flow`：从前置挑战、验证码、签名、登录态业务动作或 WebSocket 长连接一路走到最终业务接口
-- 多目标场景：同一项目包含多个签名、验证码或 JS runtime，拆分为 `runtime/*.code.js`
+- `signature`：请求签名、摘要、编码与环境遥测参数分析（如 `h5st`、`a_bogus`、`black_box`、`sensor_data`）
+- `captcha`：前端人机校验与多阶段挑战交互流分析（Turnstile、reCAPTCHA、滑块、旋转、点选、九宫格、行为校验及凭证流转）
+- `hybrid`：人机校验凭证 + 请求签名/摘要参数组合协议链
+- `full_flow`：从前置挑战、交互校验、请求签名、登录态业务流或 WebSocket 长连接直至最终协议响应的端到端研究
+- 多目标场景：同一研究项目包含多个签名模块、校验子链或独立 JS runtime，拆分为 `runtime/*.code.js`
 
 ---
 
@@ -96,7 +96,7 @@ TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
 ```text
 0. 读取/初始化 补环境进展清单.md（续跑直接从上次 checkpoint 恢复）
 1. 盘点本地文件与目标说明（target_info.md / param_info.md / 目标.txt）→ 判定任务类型
-2. （可选）若遇到多段挑战、跨域 iframe、Cookie 注入、验证码或 WS 等复杂结构，速览 references/anti-bot-patterns.md 避开架构盲区（禁止抄任何历史字段值）
+2. （可选）若遇到多段挑战、跨域 iframe、Cookie 注入、人机校验或 WS 等复杂结构，速览 references/runtime-architecture-patterns.md 避开架构盲区（禁止套用任何历史字段值）
 3. 通过 TraceChrome MCP（或已有 trace_root）还原完整请求链、目标 JS、动态 eval、入参、生成入口与成功口径
 4. 复制 assets/rtproxy.js 到任务目录，按固定宿主大区建立 code.js（// 目标js 分界 + get_xxx(input)）
 5. 进入最小补环境迭代闭环：
@@ -130,7 +130,7 @@ TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
 - `references/param-pause-notes.md`：`param_info.md` 模板、暂停边界与关键注意事项
 
 ### 专项场景（命中时读取）
-- **风控与验证码通用架构速查（按需）**：`references/anti-bot-patterns.md`（6 类反爬/验证码架构防坑要点，去历史值偏置；默认先走通用 TraceChrome 因果链，遇架构盲区时速览）
+- **客户端运行时架构速查（按需）**：`references/runtime-architecture-patterns.md`（6 类前端保护与协议架构技术要点，去历史值偏置；默认先走通用 TraceChrome 因果链，遇架构盲区时速览）
 - **全验证码与挑战**：`references/workflow-captcha-chain.md`、`references/workflow-captcha-unified.md`；按题型选读 `workflow-slider-captcha.md`（滑块/旋转）、`workflow-click-grid-behavior-captcha.md`（点选/宫格/行为/隐形）、`captcha-env-matrix.md`、`captcha-failure-taxonomy.md`、`captcha-vision-guidelines.md`、`captcha-artifact-schema.md`、`trace-captcha-artifact-extraction.md`
 - **登录态状态型业务流**：`references/workflow-stateful-business-flow.md`
 - **WebSocket / 长连接协议流**：`references/workflow-websocket-business-flow.md`

@@ -26,7 +26,7 @@
      - `full_flow_protocol_business`（WebSocket/WSS/protobuf/心跳/ACK/回执长连接协议）
      - `full_flow_guarded_send`（发送/评论/发布/下单等主动动作，必须以服务端回执或实际生效为口径）
    - `unknown`：证据不足，需先通过 TraceChrome MCP 采集基线。
-4. **架构盲区快速预判（可选）**：默认以当前 TraceChrome 实采因果链为唯一真值；若目标属于多段 WAF 挑战、跨域 iframe、两段式 Cookie 注入、交互验证码或 WebSocket 协议，可按需速览 `references/anti-bot-patterns.md` 避开常见架构陷阱（严禁套用任何历史字段值）。
+4. **架构盲区快速预判（可选）**：默认以当前 TraceChrome 实采因果链为唯一真值；若目标属于多段挑战、跨域 iframe、两段式 Cookie 注入、交互校验或 WebSocket 协议，可按需速览 `references/runtime-architecture-patterns.md` 避开常见架构陷阱（严禁套用任何历史字段值）。
 
 ---
 
@@ -75,7 +75,7 @@ version_material: target_js_url/sha256, eval_sha256, worker_url, wasm_sha256, se
 ### 3.2 阶段 0-3 必须输出的结构化摘要（同步写入 `补环境进展清单.md`）
 ```text
 - 目标类型 / full_flow 子类型:
-- 识别到的风控/挑战架构形态（参考 `references/anti-bot-patterns.md`，无则写通用）:
+- 识别到的运行时架构形态（参考 `references/runtime-architecture-patterns.md`，无则写通用）:
 - TraceChrome 会话 ID 与 trace_root:
 - runtime_shape / version_risk / version_material:
 - 目标参数 / token / 凭证及注入位置:

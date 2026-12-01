@@ -68,7 +68,7 @@ unknown            证据不足，必须补题面和请求链
 硬规则:
 
 - 每一轮题面响应后都重新判定 `challenge_type`，不得沿用上一轮题型。
-- `references/anti-bot-patterns.md` 只提供通用架构防坑要点，不能替代本轮 TraceChrome 实采与题型识别。
+- `references/runtime-architecture-patterns.md` 只提供通用架构要点，不能替代本轮 TraceChrome 实采与题型识别。
 - 连续失败后重新拉题面时必须重新读取 `tp/type/captchaType/question/img/prompt/config`。
 - 题型切换是风控信号，不是异常；不要把点选/宫格新题型误判为滑块 offset 或轨迹错误。
 - 题型变化后必须重新选择 solver、事件策略、proof schema、artifact schema 和验证口径。
@@ -159,7 +159,7 @@ vision / rule solver 调用
 提交接口返回 code=0 / success=true 且 token/vt/ticket/validate 非空。
 
 业务口径:
-原业务接口越过验证码拦截，进入真实业务响应。
+原业务接口完成人机校验流程后，进入真实业务响应。
 ```
 
 如果验证码 token 已拿到但原业务不放行，不要回头盲补图片或轨迹；优先检查 token 注入、签名、加密、Cookie、时效和同轮状态。

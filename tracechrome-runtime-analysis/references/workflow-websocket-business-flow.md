@@ -145,5 +145,5 @@ param_info.md
 
 ## 架构防坑速查（按需）
 
-WebSocket 长连接若同时叠加前置签名、动态 token 握手、登录态 Cookie 或验证码校验，可按需速览 `references/anti-bot-patterns.md`，并优先用 TraceChrome MCP 的 `get_websocket_handshakes`、`get_websocket_frames` 与 `jscall` 中的 `ws_bind` 还原真实建连与组包链。
+WebSocket 长连接若同时叠加前置签名、动态 token 握手、登录态 Cookie 或人机校验，可按需速览 `references/runtime-architecture-patterns.md`，并优先用 TraceChrome MCP 的 `get_websocket_handshakes`、`get_websocket_frames` 与 `jscall` 中的 `ws_bind` 还原真实建连与组包链。
 

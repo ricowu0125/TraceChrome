@@ -142,4 +142,4 @@ WebSocket / 长连接节点:
 
 ## 架构防坑速查（按需）
 
-若当前登录态业务流叠加了多段 WAF 挑战、签名 SDK、交互验证码或 WebSocket 协议，可按需速览 `references/anti-bot-patterns.md` 核对多进程 PID 隔离、同轮绑定与多层验收口径，严禁套用任何历史字段值。
+若当前登录态业务流叠加了多段挑战、签名 SDK、交互校验或 WebSocket 协议，可按需速览 `references/runtime-architecture-patterns.md` 核对多进程 PID 隔离、同轮绑定与多层验证口径，严禁套用任何历史字段值。

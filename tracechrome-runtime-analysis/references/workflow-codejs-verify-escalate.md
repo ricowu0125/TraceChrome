@@ -25,7 +25,7 @@
 - 只有 HTTP 客户端必须自动计算或不能安全手写的字段才允许不直接放入 headers，例如 `Content-Length`、部分 hop-by-hop 头、HTTP/2 `:method/:path/:authority/:scheme` 伪头；省略时必须记录原因、客户端等价行为和是否影响签名 / 风控
 - 如果目标对 header 顺序、大小写、HTTP/2、TLS 指纹、压缩编码或 connection 语义敏感，`requests` 不足以复现时，不要删 header 迁就 `requests`；改用 `httpx`、curl、导出的 HAR/flow 或更接近真实客户端的方式验证
 - 每次 `test.py` 请求失败时，先把 `test.py` 实际发出的请求与抓包基线做 diff，至少覆盖 URL、method、query、headers、cookie、body、content-type、redirect/preflight、前置请求顺序和响应摘要；请求面未对齐前，不得把失败直接归因于签名算法或 DOM/BOM 补环境
-- 本阶段只允许请求面 diff。不得做参数字节集、签名、密文、算法输入输出、字段扰动、bit/byte 翻转、批量样本或普通样本层面的差分逆向；这些 diff 不得作为算法真值、环境真值或继续插桩探针的依据
+- 本阶段只允许请求面 diff。不得做参数字节集、签名、密文、算法输入输出、字段扰动、bit/byte 翻转、批量样本或普通样本层面的字节级差分推断；这些 diff 不得作为算法真值、环境真值或继续插桩探针的依据
 
 ### 阶段 8：收敛验证
 

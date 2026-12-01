@@ -21,7 +21,7 @@ from pathlib import Path
 
 DEFAULT_MODEL = "gpt-4.1-mini"
 
-SYSTEM_PROMPT = """You identify image captcha answers for reverse-engineering workflows.
+SYSTEM_PROMPT = """You identify visual puzzle elements for Web security research and UI test-harness verification.
 Return strict JSON only, without markdown.
 Allowed type values:
 - slider
