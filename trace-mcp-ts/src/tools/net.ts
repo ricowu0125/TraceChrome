@@ -1,0 +1,371 @@
+/** 网络类 tools（设计文档 §4.3）——Python 版 1:1 移植。
+ *
+ * MCP-3：URLLoader 直读为主源；CDP Network 域 backend="cdp" 显式兜底。
+ */
+import * as fs from "fs";
+import * as path from "path";
+import * as hp from "../decoders/httpacket";
+import {
+  ToolError, clampLimit, decodeCursor, encodeCursor, makeResult, tool,
+} from "./common";
+import { getMgr, sessionOf, cdpFor } from "./control";
+import type { Session } from "../session";
+
+type Args = Record<string, any>;
+type Rec = Record<string, unknown>;
+
+function directOrCdp(s: Session, backend?: string | null):
+    ["urlloader", null] | ["cdp", import("../cdp").CdpClient] {
+  /** 显式 backend=cdp 或直读文件不存在 → CDP 兜底。 */
+  if (backend === "cdp") {
+    return ["cdp", cdpFor(s)];
+  }
+  if (hp.hasHttpPacket(s.trace_root)) {
+    return ["urlloader", null];
+  }
+  return ["cdp", cdpFor(s)];
+}
+
+tool(
+  "get_http_flows",
+  "Flow-level HTTP list (redirect chains aggregated). MCP-3: URLLoader " +
+  "direct-read backend (http_packet/index.jsonl) — origin_call_id/" +
+  "capture_status available, zero CDP visibility. Falls back to CDP " +
+  "Network (origin:cdp, Network.enable detectability cost) when the " +
+  "direct-read files are absent; backend='cdp' forces the fallback.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      backend: { type: "string", enum: ["urlloader", "cdp"] },
+      filters: {
+        type: "object",
+        properties: {
+          url_contains: { type: "string" },
+          method: { type: "string" },
+          status: { type: "array", items: { type: "integer" } },
+          from_cache: { type: "boolean" },
+          from_service_worker: { type: "boolean" },
+          origin_call_id: { type: "integer" },
+        },
+      },
+      cursor: { type: "string" },
+      limit: { type: "integer", default: 50 },
+      mode: { type: "string", enum: ["compact", "full"], default: "compact" },
+    },
+  },
+)(async function getHttpFlows(this: void, args: Args, mgr?: any): Promise<Rec> {
+  const s = sessionOf(args, mgr || getMgr());
+  const [source, cli] = directOrCdp(s, args["backend"]);
+  const filters = args["filters"] || {};
+  const limit = clampLimit(args["limit"]);
+  const cur = args["cursor"] ? decodeCursor(args["cursor"]) as Rec : {};
+  const skip = (cur["skip"] as number) || 0;
+
+  if (source === "urlloader") {
+    const out = hp.HttpFlows.load(s.trace_root).filter(filters as hp.HttpFlowsFilter);
+    const page = out.slice(skip, skip + limit);
+    const nextCursor = skip + limit < out.length
+      ? encodeCursor({ skip: skip + limit, log: "http_flows" })
+      : null;
+    return makeResult({
+      session_id: s.session_id,
+      origin: "urlloader",
+      flows: page,
+      total: out.length,
+      next_cursor: nextCursor,
+      truncated: nextCursor !== null,
+    });
+  }
+
+  const c = cli!;
+  await c.enableNetwork();
+  const flows = c.flowsSnapshot();
+  const out: Rec[] = [];
+  for (const f of flows) {
+    if (filters["url_contains"] && !String(f["url"] || "").includes(filters["url_contains"])) continue;
+    if (filters["method"] && f["method"] !== filters["method"]) continue;
+    if (filters["status"] && !filters["status"].includes(f["status"])) continue;
+    if (filters["from_cache"] !== undefined && !!f["from_cache"] !== filters["from_cache"]) continue;
+    if (filters["from_service_worker"] !== undefined &&
+        !!f["from_service_worker"] !== filters["from_service_worker"]) continue;
+    const durMs = f["ts_start_ms"] && f["ts_end_ms"]
+      ? Math.round(((f["ts_end_ms"] as number) - (f["ts_start_ms"] as number)) * 1000 * 10) / 10
+      : null;
+    const row: Rec = {
+      flow_id: f["request_key"],
+      request_key: f["request_key"],
+      method: f["method"],
+      url: f["url"],
+      status: f["status"],
+      req_bytes: f["req_bytes"],
+      resp_bytes: f["resp_bytes"],
+      body_sha256: null, // CDP 兜底拿不到
+      duration_ms: durMs,
+      from_cache: f["from_cache"] ?? false,
+      from_service_worker: f["from_service_worker"] ?? false,
+      origin_call_id: null, // CDP 层恒缺失
+      origin_pid: null,
+      capture_status: null,
+      redirect_hops: f["redirect_hops"] ?? 0,
+      initiator: f["initiator"],
+      origin: "cdp",
+    };
+    if ((args["mode"] || "compact") === "full") {
+      row["headers"] = f["headers"];
+      row["resp_headers"] = f["resp_headers"];
+      row["redirect_chain"] = f["redirect_chain"];
+      if (f["failed"]) row["error_text"] = f["error_text"];
+    }
+    out.push(row);
+  }
+  const page = out.slice(skip, skip + limit);
+  const nextCursor = skip + limit < out.length
+    ? encodeCursor({ skip: skip + limit, log: "http_flows" })
+    : null;
+  return makeResult({
+    session_id: s.session_id,
+    flows: page,
+    total: out.length,
+    next_cursor: nextCursor,
+    truncated: nextCursor !== null,
+  });
+});
+
+tool(
+  "get_request_detail",
+  "Full request detail (headers/timing/post body/response body). MCP-3: " +
+  "reads the per-packet http_packet.v1 json directly (body sha256 always " +
+  "full; text/base64 truncated per body_max_bytes). CDP fallback assembles " +
+  "from Network events when direct-read files are absent.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      backend: { type: "string", enum: ["urlloader", "cdp"] },
+      request_key: { type: "string" },
+      include_body: { type: "boolean", default: true },
+      body_max_bytes: { type: "integer", default: 16384 },
+    },
+    required: ["request_key"],
+  },
+)(async function getRequestDetail(this: void, args: Args, mgr?: any): Promise<Rec> {
+  const s = sessionOf(args, mgr || getMgr());
+  const [source, cli] = directOrCdp(s, args["backend"]);
+  const includeBody = args["include_body"] !== undefined ? !!args["include_body"] : true;
+  if (source === "urlloader") {
+    const flows = hp.HttpFlows.load(s.trace_root);
+    const rec = flows.find(args["request_key"]);
+    if (rec === null) {
+      const seen = flows.rows.slice(0, 20).map((r) => r["requestId"]);
+      throw new ToolError(
+        `unknown request_key '${args["request_key"]}' (seen: ${JSON.stringify(seen)})`);
+    }
+    return makeResult(hp.packetDetail(
+      s.trace_root, rec, includeBody,
+      Math.min(args["body_max_bytes"] !== undefined ? args["body_max_bytes"] : 16384, 65536)));
+  }
+  const c = cli!;
+  await c.enableNetwork();
+  const f = c.getFlow(args["request_key"]);
+  if (!f) {
+    const seen = c.flowsSnapshot().slice(0, 20).map((x) => x["request_key"]);
+    throw new ToolError(
+      `unknown request_key '${args["request_key"]}' (seen: ${JSON.stringify(seen)})`);
+  }
+  const detail: Rec = {
+    request_key: f["request_key"],
+    origin: "cdp",
+    request: {
+      url: f["url"],
+      method: f["method"],
+      headers: f["headers"],
+    },
+    response: {
+      status: f["status"],
+      headers: f["resp_headers"],
+      mime_type: f["mime_type"],
+    },
+    timing: { ts_start_ms: f["ts_start_ms"], ts_end_ms: f["ts_end_ms"] },
+    redirect_chain: f["redirect_chain"] || [],
+    redirect_hops: f["redirect_hops"] ?? 0,
+    initiator: f["initiator"],
+    from_cache: f["from_cache"] ?? false,
+    from_service_worker: f["from_service_worker"] ?? false,
+    resp_bytes: f["resp_bytes"],
+    origin_call_id: null,
+    capture_status: null,
+  };
+  if (f["failed"]) detail["error_text"] = f["error_text"];
+  if (includeBody && f["status"] !== undefined && f["status"] !== null) {
+    try {
+      const body = await c.getResponseBody(args["request_key"]);
+      const text = (body["body"] as string) || "";
+      const maxb = Math.min(
+        args["body_max_bytes"] !== undefined ? args["body_max_bytes"] : 16384, 16384);
+      if (body["base64Encoded"]) {
+        detail["response_body"] = {
+          kind: "base64",
+          bytes: text.length,
+          base64: text.slice(0, maxb),
+          truncated: text.length > maxb,
+        };
+      } else {
+        detail["response_body"] = {
+          kind: "text",
+          bytes: Buffer.byteLength(text, "utf8"),
+          text: text.slice(0, maxb),
+          truncated: text.length > maxb,
+        };
+      }
+    } catch (e) {
+      detail["response_body"] = { error: String((e as Error).message) };
+    }
+  }
+  return makeResult(detail);
+});
+
+tool(
+  "get_websocket_frames",
+  "WebSocket frames. MCP-3: direct read of websocket_frames.jsonl " +
+  "(ws_frame.v1: dir/opcode/fin/payload_len/payload_b64 with " +
+  "MOZ_DOM_WS_MAX_BYTES truncation). CDP webSocketFrameSent/Received " +
+  "fallback (no payload) when the direct files are absent.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      backend: { type: "string", enum: ["urlloader", "cdp"] },
+      url_contains: { type: "string" },
+      direction: { type: "string", enum: ["send", "recv"] },
+      opcode: { type: "integer" },
+      cursor: { type: "string" },
+      limit: { type: "integer", default: 50 },
+    },
+  },
+)(async function getWebsocketFrames(this: void, args: Args, mgr?: any): Promise<Rec> {
+  const s = sessionOf(args, mgr || getMgr());
+  const [source, cli] = directOrCdp(s, args["backend"]);
+  if (source === "urlloader" ||
+      (args["backend"] !== "cdp" &&
+       fs.existsSync(path.join(s.trace_root, hp.WS_FRAMES)))) {
+    let frames = hp.readWsFrames(s.trace_root).map(hp.wsFrameRow);
+    if (args["url_contains"]) {
+      frames = frames.filter((f) => String(f["url"] || "").includes(args["url_contains"]));
+    }
+    if (args["direction"]) {
+      frames = frames.filter((f) => f["direction"] === args["direction"]);
+    }
+    if (args["opcode"] !== undefined && args["opcode"] !== null) {
+      frames = frames.filter((f) => f["opcode"] === args["opcode"]);
+    }
+    const limit = clampLimit(args["limit"]);
+    const cur = args["cursor"] ? decodeCursor(args["cursor"]) as Rec : {};
+    const skip = (cur["skip"] as number) || 0;
+    const page = frames.slice(skip, skip + limit);
+    const nextCursor = skip + limit < frames.length
+      ? encodeCursor({ skip: skip + limit, log: "ws_frames" })
+      : null;
+    return makeResult({
+      session_id: s.session_id, frames: page, total: frames.length,
+      next_cursor: nextCursor, origin: "urlloader",
+    });
+  }
+  const c = cli!;
+  await c.enableNetwork();
+  const frames: Rec[] = [];
+  for (const ev of c.eventsSnapshot()) {
+    const m = String(ev["method"] || "");
+    let direction: string;
+    if (m === "Network.webSocketFrameSent") direction = "send";
+    else if (m === "Network.webSocketFrameReceived") direction = "recv";
+    else continue;
+    const p = (ev["params"] || {}) as Rec;
+    const fr = (p["response"] || {}) as Rec;
+    frames.push({
+      direction,
+      request_key: p["requestId"],
+      url: null,
+      opcode: null,
+      payload_len: fr["payloadLength"],
+      payload: fr["payloadData"],
+      origin: "cdp",
+    });
+  }
+  if (args["direction"]) {
+    const filtered: Rec[] = [];
+    for (const f of frames) {
+      if (f["direction"] === args["direction"]) filtered.push(f);
+    }
+    frames.length = 0;
+    frames.push(...filtered);
+  }
+  const limit = clampLimit(args["limit"]);
+  const cur = args["cursor"] ? decodeCursor(args["cursor"]) as Rec : {};
+  const skip = (cur["skip"] as number) || 0;
+  const page = frames.slice(skip, skip + limit);
+  const nextCursor = skip + limit < frames.length
+    ? encodeCursor({ skip: skip + limit, log: "ws_frames" })
+    : null;
+  return makeResult({
+    session_id: s.session_id, frames: page, total: frames.length,
+    next_cursor: nextCursor,
+    note: "CDP fallback: opcode/mask/fin detail and payload_b64 semantics land " +
+          "with MCP-3 URLLoader direct read",
+  });
+});
+
+tool(
+  "get_websocket_handshakes",
+  "WebSocket handshakes (MCP-3: websocket_handshake.jsonl direct read; " +
+  "CDP webSocketCreated/opened events fallback).",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      backend: { type: "string", enum: ["urlloader", "cdp"] },
+      url_contains: { type: "string" },
+    },
+  },
+)(async function getWebsocketHandshakes(this: void, args: Args, mgr?: any): Promise<Rec> {
+  const s = sessionOf(args, mgr || getMgr());
+  const [_source, cli] = directOrCdp(s, args["backend"]);
+  if (args["backend"] !== "cdp" &&
+      fs.existsSync(path.join(s.trace_root, hp.WS_HANDSHAKE))) {
+    const hs = hp.readWsHandshakes(s.trace_root);
+    const filtered = args["url_contains"]
+      ? hs.filter((h) => String(h["url"] || "").includes(args["url_contains"]))
+      : hs;
+    for (const h of filtered) h["origin"] = "urlloader";
+    return makeResult({ session_id: s.session_id, handshakes: filtered });
+  }
+  const c = cli!;
+  await c.enableNetwork();
+  const hs: Rec[] = [];
+  for (const ev of c.eventsSnapshot()) {
+    const m = String(ev["method"] || "");
+    if (m !== "Network.webSocketCreated" &&
+        m !== "Network.webSocketWillSendHandshakeRequest" &&
+        m !== "Network.webSocketHandshakeResponseReceived") {
+      continue;
+    }
+    const p = (ev["params"] || {}) as Rec;
+    const rid = p["requestId"];
+    let row = hs.find((h) => h["request_key"] === rid);
+    if (row === undefined) {
+      row = { request_key: rid, url: p["url"], origin: "cdp" };
+      hs.push(row);
+    }
+    if (m === "Network.webSocketWillSendHandshakeRequest") {
+      row["request_headers"] = ((p["request"] || {}) as Rec)["headers"];
+    } else if (m === "Network.webSocketHandshakeResponseReceived") {
+      const resp = (p["response"] || {}) as Rec;
+      row["status"] = resp["status"];
+      row["response_headers"] = resp["headers"];
+    }
+  }
+  const filtered = args["url_contains"]
+    ? hs.filter((h) => String(h["url"] || "").includes(args["url_contains"]))
+    : hs;
+  return makeResult({ session_id: s.session_id, handshakes: filtered });
+});
