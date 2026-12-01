@@ -47,7 +47,7 @@
 - jscall:
 - HTTP 包:
 - 已读 references:
-- 已读产品文档:
+- 风控/挑战架构形态:
 - 输入说明文件是否需要重读:
 
 ## 目标矩阵
@@ -164,7 +164,7 @@
 - 当前补环境大区：记录 `current_env_region`、`last_env_region_edited`、`cross_region_edit`、`cross_region_reason`、`region_comment_updated`；没有确定大区前不得写入 `code.js`。
 - 出值优先状态：记录 `value_first_goal`、`current_value_boundary`、`current_value_status`、`env_quality_phase`、`browser_completeness_blocked`；没有出值前不得把“完整浏览器化”或无关环境质量提升写成下一步。
 - 续跑判定：同一任务继续时记录 `resume_decision=continue`；因目标、runtime_mode、trace、请求链、账号/页面状态、触发动作或验证口径变化而回退时记录 `resume_decision=rollback` 和 `rollback_reason`。
-- 已读证据/引用：记录已读取且仍有效的目标说明文件、trace 分区、HTTP 包、jscall、reference 和产品文档；同一任务续跑时不得重复加载这些材料，除非用户补充了新材料或当前文件发生变化。
+- 已读证据/引用：记录已读取且仍有效的目标说明文件、trace 分区、HTTP 包、jscall 与 reference；同一任务续跑时不得重复加载这些材料，除非用户补充了新材料或当前文件发生变化。
 - 中途提醒：用户在任务中途补充的注意事项必须写入 `mid_task_reminders`，例如动态 JS 必须 live 拉取、某 header 不能省略、某 token 必须同轮 fresh；这类提醒只更新清单和下一步，不触发阶段 0-3 重跑。
 - 输入说明文件重读状态：记录 `目标.txt`、`target_info.md`、`param_info.md` 是否需要重读；默认续跑不重读，只有用户明确更新或清单冲突时才重读。
 - 请求面基线：记录目标请求和关键前置请求的完整 headers、cookie、query、body、method、URL、redirect、preflight、会话状态和 HTTP 版本 / HTTP2 伪头映射；不得只记录动态参数或签名字段。
@@ -195,7 +195,7 @@
 - 验证码任务必须记录初始化接口、题面接口、提交校验接口、通过凭证字段、凭证注入位置和最终业务验证请求
 - 业务中途验证码必须记录原业务请求、拦截响应、校验后回放的业务请求，以及最终是否恢复正常业务数据
 - 混合链必须记录验证码凭证是否 fresh、是否同轮注入签名前材料、签名 / 加密是否覆盖该凭证
-- 安全产品同类特征、命中的安全产品、已读取的产品文档；没有命中也要写明“未发现同类安全产品特征”
+- 观测到的风控/挑战架构形态（如多段 WAF/跨域 iframe/两段 Cookie/签名 SDK/交互验证码/WS）与对应多层验收口径；没有特殊风控时写明“常规签名/业务接口”
 - 阶段 4 门禁是否满足：目标 JS、完整入参、生成方法、`jscall` 定位证据、匹配 `trace_root/` 真实证据；`rtwatch` / Proxy / `rt_log` 观察是阶段 4 首轮动作，不是进入门禁
 - 阶段 4.0 检测证据链：正式修改 `code.js` 前必须记录目标链路相关 evidence cards；每条至少包含 `evidence_id`、trace 分区/文件、`seq`、操作、对象/成员、`detect_class`、目标边界关系、补法策略和状态。
 - 每个新增环境项必须引用 `evidence_id`；没有 `evidence_id` 的项只能写入 `待确认环境项` 或 `candidate_gap`，不得写入交付版 `code.js` / `runtime/*.code.js`。

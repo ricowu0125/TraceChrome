@@ -103,6 +103,6 @@ state_in 与 state_out 必须携带 profile_id、profile_sha256、state_scope_ke
 - 请求步骤、Cookie/Storage transition 的名称和归属，不记录敏感值
 - 目标产品成功信号、最终业务状态和明确 result classification
 
-建议的通用分类为 PASS、RUNTIME_ERROR、DYNAMIC_RESOURCE_ERROR、CHALLENGE_REJECTED、TRANSPORT_ERROR、PROXY_ERROR、FINAL_BLOCK；产品文档可增加更细分类。HTTP 200、非空参数、token 存在或 body 长度单独都不能算通过，必须达到当前目标定义的服务端放行和最终业务口径。
+建议的通用分类为 PASS、RUNTIME_ERROR、DYNAMIC_RESOURCE_ERROR、CHALLENGE_REJECTED、TRANSPORT_ERROR、PROXY_ERROR、FINAL_BLOCK；必要时可按目标场景细化。HTTP 200、非空参数、token 存在或 body 长度单独都不能算通过，必须达到当前目标定义的服务端放行和最终业务口径。
 
 在 补环境进展清单.md 的当前快照和目标矩阵中维护：active_profile_id、profile_sha256、profile_mode、runner_compatibility、state_scope_key、state_action、transport_binding、resource_hashes、last_verified_at 和 validation_result。恢复任务时 context 不一致必须回退到 fresh baseline，不得用历史“曾通过”代替当前轮验证。

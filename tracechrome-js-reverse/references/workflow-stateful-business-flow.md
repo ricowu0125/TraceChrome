@@ -140,26 +140,6 @@ WebSocket / 长连接节点:
 - 把环境绑定材料套给另一个 Cookie、另一个账号或另一个浏览器 profile。
 - 交付脚本依赖本地 trace 文件，导致给别人无法运行。
 
-## 产品文档命中
+## 架构防坑速查（按需）
 
-出现安全产品、风控 header、动态 token、验证码、签名、加密、行为上报或平台特征时，必须先读 `references/products/index.md` 并命中对应产品。
-
-例如出现抖音 Creator IM 私信特征时，读取：
-
-```text
-references/products/dy_creator_im.md
-```
-
-如果同链路还出现 `a_bogus`、`msToken`、`webmssdk`、`sdk-glue`、`bdms`、`SecureSDK`、`web_protect`，同时读取：
-
-```text
-references/products/dy_abgous.md
-```
-
-商家后台 WebSocket / 长连接类任务可按特征读取：
-
-```text
-references/products/jd_daojia_ws.md
-references/products/ele_accs_lwp.md
-references/products/mt_waimai_ws.md
-```
+若当前登录态业务流叠加了多段 WAF 挑战、签名 SDK、交互验证码或 WebSocket 协议，可按需速览 `references/anti-bot-patterns.md` 核对多进程 PID 隔离、同轮绑定与多层验收口径，严禁套用任何历史字段值。

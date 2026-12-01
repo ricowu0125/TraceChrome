@@ -17,7 +17,7 @@ TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Appl
 | 路径 | 作用 |
 |---|---|
 | `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（提供 21 个工具：启动/停止浏览器、CDP 导航、`eval_js`、调用树/DOM/熵/网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
-| `tracechrome-js-reverse/` | 配套的 JS 逆向与补环境 Agent Skill（整合 TraceChrome MCP 21 工具取证工作流、修复版 `assets/rtproxy.js` Node 代理探测、21 个 DOM/BOM 环境对象库、29 个主流风控/验证码产品专项参考与证据门禁） |
+| `tracechrome-js-reverse/` | 配套的 JS 逆向与补环境 Agent Skill（整合 TraceChrome MCP 21 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 代理探测、21 份标准 DOM/BOM 语义卡、通用风控/验证码架构防坑速查表与证据门禁） |
 | `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
 
 ---
@@ -100,7 +100,7 @@ grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 本仓库内置了与 TraceChrome MCP 深度整合的逆向补环境 Skill（位于 `tracechrome-js-reverse/`），包含：
 - **TraceChrome MCP 21 工具取证工作流**：`browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`，把内核追踪真值直接接入补环境闭环；
 - **Node 本地代理探测闭环**：内置修复版 `assets/rtproxy.js`（支持 `proxylog.jsonl` 结构化落盘、Symbol 安全序列化、WeakMap 版 `fun_to_native` 防 `Object.getOwnPropertySymbols` 泄露）与 `assets/native_to_string.js` / `assets/node-v8-undetectable-addon/` / `scripts/trace_query.py`；
-- **专项知识库与质量门禁**：21 份 DOM/BOM 环境对象真值文档（`references/env-objects/`）、29 份主流反爬/风控/验证码产品实战参考（`references/products/`，含瑞数 RS6、Akamai、Cloudflare、DataDome、Kasada、PerimeterX、阿里云/腾讯/抖音验证码等），以及反假完成、反 VMP 内部插装、目标输出优先等硬约束。
+- **通用架构速查与质量门禁**：21 份标准 Web API / DOM / BOM 语义卡（`references/env-objects/`）、1 份去历史值偏置的 6 类风控与验证码通用架构防坑速查表（`references/anti-bot-patterns.md`，专为强基础模型 + 高精度 Trace 设计，避免单站旧攻略误导），以及反假完成、反 VMP 内部插装、目标输出优先等硬约束。
 
 根据你使用的 Agent 客户端，将 `tracechrome-js-reverse/` 复制或软链接到对应 Skills 目录即可自动发现：
 
@@ -109,15 +109,19 @@ grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 mkdir -p ~/.gemini/config/skills
 cp -R ./tracechrome-js-reverse ~/.gemini/config/skills/tracechrome-js-reverse
 
-# 2. Claude Code（全局生效）
+# 2. Grok CLI（全局生效）
+mkdir -p ~/.grok/skills
+cp -R ./tracechrome-js-reverse ~/.grok/skills/tracechrome-js-reverse
+
+# 3. Claude Code（全局生效）
 mkdir -p ~/.claude/skills
 cp -R ./tracechrome-js-reverse ~/.claude/skills/tracechrome-js-reverse
 
-# 3. Codex CLI（全局生效）
+# 4. Codex CLI（全局生效）
 mkdir -p ~/.codex/skills
 cp -R ./tracechrome-js-reverse ~/.codex/skills/tracechrome-js-reverse
 
-# 4. 仅在当前项目生效（Workspace 级）
+# 5. 仅在当前项目生效（Workspace 级）
 mkdir -p ./.agents/skills
 cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
 ```
@@ -436,7 +440,7 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Ch
 | Path | Description |
 |---|---|
 | `trace-mcp-ts/` | Core MCP server with dual Streamable HTTP & stdio transports (21 tools covering browser lifecycle, stealth CDP navigation, `eval_js`, causal call trees, DOM/BOM, entropy, HTTP/WebSocket, and Wasm trace inspection; HTTP daemon entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-js-reverse/` | Companion Agent Skill for JS reverse engineering and Node environment emulation (integrating the 21-tool TraceChrome MCP forensics workflow, patched `assets/rtproxy.js` proxy logger, 21 DOM/BOM environment object references, 29 anti-bot/captcha product playbooks, and strict evidence gates) |
+| `tracechrome-js-reverse/` | Companion Agent Skill for JS reverse engineering and Node environment emulation (integrating the 21-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` proxy logger, 21 standard DOM/BOM spec cards, a de-biased universal anti-bot/captcha architecture cheatsheet, and strict evidence gates) |
 | `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 21-tool MCP manual |
 
 ---
@@ -519,7 +523,7 @@ grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 This repository ships a dedicated JS reverse-engineering & Node environment-emulation Skill in `tracechrome-js-reverse/`, providing:
 - **21-Tool TraceChrome MCP Forensics Workflow**: `browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`, turning real Chromium kernel traces directly into actionable emulation ground truth.
 - **Local Node Proxy Probing Loop**: Ships a fixed `assets/rtproxy.js` (structured `proxylog.jsonl` output, Symbol-safe serialization, WeakMap-based `fun_to_native` preventing `Object.getOwnPropertySymbols` leaks), plus `assets/native_to_string.js`, `assets/node-v8-undetectable-addon/`, and `scripts/trace_query.py`.
-- **Domain Knowledge Base & Hard Quality Gates**: 21 DOM/BOM object reference guides (`references/env-objects/`), 29 anti-bot/captcha product playbooks (`references/products/` — covering Ruishu RS6, Akamai, Cloudflare, DataDome, Kasada, PerimeterX, Aliyun/Tencent/Douyin captchas, etc.), and strict anti-fake-completion & anti-VMP-instrumentation guardrails.
+- **Standard Spec Cards & Architecture Guardrails**: 21 standard Web API / DOM / BOM spec cards (`references/env-objects/`), a single lean de-biased anti-bot/captcha architecture cheatsheet (`references/anti-bot-patterns.md` — designed for strong base models + high-precision traces without stale site-specific values), and strict anti-fake-completion & anti-VMP-instrumentation guardrails.
 
 Copy or symlink `tracechrome-js-reverse/` into your Agent's skills directory:
 
@@ -528,15 +532,19 @@ Copy or symlink `tracechrome-js-reverse/` into your Agent's skills directory:
 mkdir -p ~/.gemini/config/skills
 cp -R ./tracechrome-js-reverse ~/.gemini/config/skills/tracechrome-js-reverse
 
-# 2. Claude Code (global)
+# 2. Grok CLI (global)
+mkdir -p ~/.grok/skills
+cp -R ./tracechrome-js-reverse ~/.grok/skills/tracechrome-js-reverse
+
+# 3. Claude Code (global)
 mkdir -p ~/.claude/skills
 cp -R ./tracechrome-js-reverse ~/.claude/skills/tracechrome-js-reverse
 
-# 3. Codex CLI (global)
+# 4. Codex CLI (global)
 mkdir -p ~/.codex/skills
 cp -R ./tracechrome-js-reverse ~/.codex/skills/tracechrome-js-reverse
 
-# 4. Workspace-scoped only
+# 5. Workspace-scoped only
 mkdir -p ./.agents/skills
 cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
 ```

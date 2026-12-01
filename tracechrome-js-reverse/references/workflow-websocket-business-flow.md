@@ -143,20 +143,7 @@ param_info.md
 - 重连时只重连 WS，不刷新前置 token，不重新注册订阅。
 - 日志打印完整 Cookie、token、loginToken、店铺账号信息。
 
-## 产品文档命中
+## 架构防坑速查（按需）
 
-出现平台特征时必须同时命中对应 products 文档：
-
-```text
-京东到家 / 京东外卖商家 WS:
-references/products/jd_daojia_ws.md
-
-饿了么商家 ACCS / DingTalk LWP:
-references/products/ele_accs_lwp.md
-
-美团外卖商家 WebSocket:
-references/products/mt_waimai_ws.md
-```
-
-如果链路还出现 `h5st`、`a_bogus`、验证码、ticket guard 或其它安全产品特征，继续按 `references/products/index.md` 命中对应产品。
+WebSocket 长连接若同时叠加前置签名、动态 token 握手、登录态 Cookie 或验证码校验，可按需速览 `references/anti-bot-patterns.md`，并优先用 TraceChrome MCP 的 `get_websocket_handshakes`、`get_websocket_frames` 与 `jscall` 中的 `ws_bind` 还原真实建连与组包链。
 

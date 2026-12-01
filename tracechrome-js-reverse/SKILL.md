@@ -96,7 +96,7 @@ TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
 ```text
 0. 读取/初始化 补环境进展清单.md（续跑直接从上次 checkpoint 恢复）
 1. 盘点本地文件与目标说明（target_info.md / param_info.md / 目标.txt）→ 判定任务类型
-2. 安全产品强制命中识别：遇同类特征先读 references/products/index.md → 只读命中的产品文档
+2. （可选）若遇到多段挑战、跨域 iframe、Cookie 注入、验证码或 WS 等复杂结构，速览 references/anti-bot-patterns.md 避开架构盲区（禁止抄任何历史字段值）
 3. 通过 TraceChrome MCP（或已有 trace_root）还原完整请求链、目标 JS、动态 eval、入参、生成入口与成功口径
 4. 复制 assets/rtproxy.js 到任务目录，按固定宿主大区建立 code.js（// 目标js 分界 + get_xxx(input)）
 5. 进入最小补环境迭代闭环：
@@ -130,7 +130,7 @@ TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
 - `references/param-pause-notes.md`：`param_info.md` 模板、暂停边界与关键注意事项
 
 ### 专项场景（命中时读取）
-- **安全产品知识库**：`references/products/index.md`（强制首读索引，命中后只读 `references/products/<product>.md`）
+- **风控与验证码通用架构速查（按需）**：`references/anti-bot-patterns.md`（6 类反爬/验证码架构防坑要点，去历史值偏置；默认先走通用 TraceChrome 因果链，遇架构盲区时速览）
 - **全验证码与挑战**：`references/workflow-captcha-chain.md`、`references/workflow-captcha-unified.md`；按题型选读 `workflow-slider-captcha.md`（滑块/旋转）、`workflow-click-grid-behavior-captcha.md`（点选/宫格/行为/隐形）、`captcha-env-matrix.md`、`captcha-failure-taxonomy.md`、`captcha-vision-guidelines.md`、`captcha-artifact-schema.md`、`trace-captcha-artifact-extraction.md`
 - **登录态状态型业务流**：`references/workflow-stateful-business-flow.md`
 - **WebSocket / 长连接协议流**：`references/workflow-websocket-business-flow.md`

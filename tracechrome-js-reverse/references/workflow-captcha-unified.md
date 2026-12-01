@@ -68,7 +68,7 @@ unknown            证据不足，必须补题面和请求链
 硬规则:
 
 - 每一轮题面响应后都重新判定 `challenge_type`，不得沿用上一轮题型。
-- 产品文档只提供接口、字段和常见坑，不能替代本轮题型识别。
+- `references/anti-bot-patterns.md` 只提供通用架构防坑要点，不能替代本轮 TraceChrome 实采与题型识别。
 - 连续失败后重新拉题面时必须重新读取 `tp/type/captchaType/question/img/prompt/config`。
 - 题型切换是风控信号，不是异常；不要把点选/宫格新题型误判为滑块 offset 或轨迹错误。
 - 题型变化后必须重新选择 solver、事件策略、proof schema、artifact schema 和验证口径。
