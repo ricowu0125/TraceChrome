@@ -11,7 +11,8 @@ TraceChrome 是面向浏览器行为追踪与高保真沙箱逆向的 macOS Appl
 | 路径 | 作用 |
 |---|---|
 | `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（提供 21 个工具：启动/停止浏览器、CDP 导航、`eval_js`、调用树/DOM/熵/网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
-| `README.md` | MCP 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
+| `tracechrome-js-reverse/` | 配套的 JS 逆向与补环境 Agent Skill（整合 TraceChrome MCP 21 工具取证工作流、修复版 `assets/rtproxy.js` Node 代理探测、21 个 DOM/BOM 环境对象库、29 个主流风控/验证码产品专项参考与证据门禁） |
+| `README.md` | MCP 与配套 Skill 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
 
 ---
 
@@ -87,6 +88,36 @@ claude mcp add --transport http trace http://127.0.0.1:60148/mcp
 # Grok CLI
 grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 ```
+
+### 5. 安装配套逆向 Skill（`tracechrome-js-reverse`）
+
+本仓库内置了与 TraceChrome MCP 深度整合的逆向补环境 Skill（位于 `tracechrome-js-reverse/`），包含：
+- **TraceChrome MCP 21 工具取证工作流**：`browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`，把内核追踪真值直接接入补环境闭环；
+- **Node 本地代理探测闭环**：内置修复版 `assets/rtproxy.js`（支持 `proxylog.jsonl` 结构化落盘、Symbol 安全序列化、WeakMap 版 `fun_to_native` 防 `Object.getOwnPropertySymbols` 泄露）与 `assets/native_to_string.js` / `assets/node-v8-undetectable-addon/` / `scripts/trace_query.py`；
+- **专项知识库与质量门禁**：21 份 DOM/BOM 环境对象真值文档（`references/env-objects/`）、29 份主流反爬/风控/验证码产品实战参考（`references/products/`，含瑞数 RS6、Akamai、Cloudflare、DataDome、Kasada、PerimeterX、阿里云/腾讯/抖音验证码等），以及反假完成、反 VMP 内部插装、目标输出优先等硬约束。
+
+根据你使用的 Agent 客户端，将 `tracechrome-js-reverse/` 复制或软链接到对应 Skills 目录即可自动发现：
+
+```bash
+# 1. Antigravity（全局生效）
+mkdir -p ~/.gemini/config/skills
+cp -R ./tracechrome-js-reverse ~/.gemini/config/skills/tracechrome-js-reverse
+
+# 2. Claude Code（全局生效）
+mkdir -p ~/.claude/skills
+cp -R ./tracechrome-js-reverse ~/.claude/skills/tracechrome-js-reverse
+
+# 3. Codex CLI（全局生效）
+mkdir -p ~/.codex/skills
+cp -R ./tracechrome-js-reverse ~/.codex/skills/tracechrome-js-reverse
+
+# 4. 仅在当前项目生效（Workspace 级）
+mkdir -p ./.agents/skills
+cp -R ./tracechrome-js-reverse ./.agents/skills/tracechrome-js-reverse
+```
+
+> **使用方式**：安装完成后重启或新开会话，在对话中直接要求 Agent 使用 `tracechrome-js-reverse` Skill 配合 TraceChrome MCP 分析目标站点（例如：“用 `tracechrome-js-reverse` 配合 TraceChrome MCP 分析 `<目标 URL>` 的加密签名并补出可运行的 Node `code.js` 和 `test.py`”）。
+> **注意**：TraceChrome MCP 的详细参数说明与 `extra_env` 调优已在 Skill 内的 `references/tracechrome-mcp-tools.md` 中同步对齐，无需手工配置外部抓包代理。
 
 ---
 

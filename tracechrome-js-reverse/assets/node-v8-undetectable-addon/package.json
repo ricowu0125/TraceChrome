@@ -1,0 +1,15 @@
+{
+  "name": "node-v8-undetectable-addon",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Minimal V8 addon that creates undetectable objects for document.all-style behavior.",
+  "main": "index.js",
+  "scripts": {
+    "install": "node -e \"console.log('native build skipped; run npm run build')\"",
+    "build": "node scripts/build.js",
+    "test": "node test.js"
+  },
+  "devDependencies": {
+    "node-gyp": "^10.3.1"
+  }
+}

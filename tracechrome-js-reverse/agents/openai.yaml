@@ -1,0 +1,4 @@
+interface:
+  display_name: "TraceChrome JS Reverse"
+  short_description: "TraceChrome MCP + Node 补环境 JS 风控逆向与全链路复现"
+  default_prompt: "使用 TraceChrome MCP 采集并分析真实浏览器全量跟踪日志（调用树、URLLoader抓包、DOM/Storage/Entropy/Wasm），并在本地 Node 环境配合 assets/rtproxy.js 将目标链路收敛为可独立运行的 code.js 与 test.py。"

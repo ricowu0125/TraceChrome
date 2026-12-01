@@ -1,0 +1,149 @@
+---
+name: tracechrome-js-reverse
+description: >-
+  JS 风控逆向补环境与全链路复现技能（TraceChrome MCP + Node 补环境闭环）。
+  用于签名/加密/指纹参数（h5st、a_bogus、sensor_data 等）、各类验证码（滑块、旋转、点选、宫格、行为、Turnstile/reCAPTCHA）、
+  验证码+签名混合链、登录态业务流与 WebSocket 协议复现。
+  通过 TraceChrome MCP 21 个工具（browser_start/wait_for/get_summary/get_call_tree/get_call_detail/get_http_flows/get_request_detail/get_records/get_wasm）
+  采集并分析真实 Chromium 浏览器全量证据，再在本地 Node 中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 无痕 toString 保护）
+  迭代收敛到可独立运行的 code.js（或 runtime/*.code.js）、test.py、param_info.md 与 补环境进展清单.md。
+---
+
+# Skill: TraceChrome JS 风控逆向与 Node 补环境
+
+本 skill 将 **TraceChrome MCP（Chromium 内核级全量取证层）** 与 **本地 Node 补环境闭环（`assets/rtproxy.js` + `code.js` + `test.py`）** 深度结合，覆盖 5 类风控逆向任务：
+
+- `signature`：签名、加密、指纹参数（如 `h5st`、`a_bogus`、`black_box`、`sensor_data`）
+- `captcha`：验证码与挑战（Turnstile、reCAPTCHA、滑块、旋转、点选、九宫格、行为验证、`vt`/`ticket`/`validate`）
+- `hybrid`：验证码通过凭证 + 签名/加密参数组合链（如 JCAP `vt` + `h5st`）
+- `full_flow`：从前置挑战、验证码、签名、登录态业务动作或 WebSocket 长连接一路走到最终业务接口
+- 多目标场景：同一项目包含多个签名、验证码或 JS runtime，拆分为 `runtime/*.code.js`
+
+---
+
+## 一、核心硬门禁（优先级高于所有流程推进）
+
+### 1. 进展清单硬门禁（`补环境进展清单.md`）
+- 除确定任务目录与读取本 skill 外，**第一步必须先查找并读取 `补环境进展清单.md`**（若旧项目叫 `补环境进展.md`，同步至 `补环境进展清单.md`）。
+- 续跑任务优先信任清单中的已确认结论，不重复全量盘点；未读清单前不得修改 `code.js` / `runtime/*.code.js` / `test.py`。
+- 每次完成“修改 → 运行验证 → 定性”闭环、确认新证据、发现证伪路线或准备交付/暂停前，**必须同轮重写更新 `补环境进展清单.md`**（保留当前真实状态与已证伪路线，删除过期项，不写流水账）。
+
+### 2. 反假完成门禁（最高优先级）
+- **绝对禁止**把 TraceChrome 抓到的历史参数、token、`captchaBody`、密文、旧 `cf_clearance` 或成功响应体复制到 `code.js` / `test.py` 中冒充本地生成结果。
+- **绝对禁止**让交付版 `code.js` / `test.py` 在运行时读取 `trace_root` 日志或旧抓包文件来产出参数或响应（若仅做离线回放，必须明确标为 `dry_run / offline_replay`，不得宣称完成）。
+- **完成唯一口径**：当前 `node code.js`（或 `runtime/*.code.js`）按显式输入**实时产出**目标值，且 `test.py` 用该实时值发出**真实请求并拿到目标业务放行响应**（验证码任务必须验证后续业务接口真正放行，不能只看校验接口返回成功）。
+
+### 3. 反浏览器自动化替代交付门禁
+- **允许**：使用 **TraceChrome MCP**（`browser_start` / `browser_navigate` / `eval_js` / `wait_for` / `browser_stop`）采集真实浏览器 trace 证据、验证页面状态和提取动态脚本。
+- **禁止**：把 TraceChrome 浏览器、Playwright、Puppeteer、Selenium 等自动化跑出的实时参数、页面结果或自动化脚本当作最终交付物替代本地 `code.js` + `test.py`。
+
+### 4. 反 VMP 内部插装与字节集 Diff 禁令
+- **绝对禁止**在 VMP / VM 解释器 / opcode handler / 字节码分发循环内部插装、下探针、加 Proxy、改写执行语义，或将内部探针沉淀进 `code.js`。
+- **绝对禁止**通过密文字节 diff、opcode diff、handler diff、bit 翻转差分来反推混淆算法或推进补环境。
+- **只允许外部边界对比**：
+  - `test.py` 实际请求与 TraceChrome `http_packet` 的请求面 diff（URL、Method、Header、Cookie、Query、Body 结构、重定向与会话态）；
+  - 本地 `proxylog.jsonl` 暴露的宿主缺口与 TraceChrome 浏览器真值（`run.jsonl`、`jscall`、`storage`、`cookie`、`event`、`entropy`）之间的外部语义差异。
+
+### 5. 目标出值优先与代理不可变门禁
+- **目标出值优先**：阶段 4-6 的首要目标是让目标 JS 在本地走到产出边界（函数返回 / 构造请求体 / Worker 返回值），不要在出值前泛补完整浏览器或无关指纹面（`canvas`/`webgl`/`audio`/`font` 等仅在目标链路确有读取且阻塞验证时补）。
+- **代理副本与防篡改**：补环境前必须将本 skill 的 `assets/rtproxy.js` 复制到项目目录 `assets/rtproxy.js`，`code.js` / `runtime/*.code.js` 只能以相对路径 `require("./assets/rtproxy.js")` 引用项目副本；不得擅自改写代理的观察逻辑或抽样丢弃 `proxylog.jsonl` 事件（关闭控制台刷屏可设 `rt_loginfo = false`）。
+- **补入双证原则**：本地 `proxylog.jsonl` / 报错仅产生**候选缺口（`candidate_gap`）**；每个准备写入 `code.js` 的环境值、descriptor、prototype、异常外观和缺失外观，必须回到 **TraceChrome 会话证据**确认真实存在性与因果作用（浏览器不存在的字段保持缺失外观，不得凭空乱补）。
+- **无痕 native 外观**：每个补出的宿主方法、getter/setter、构造器都必须立即在所在大区用 `fun_to_native(fn)`（基于 `WeakMap`，不挂任何可枚举或 Symbol 属性）做 `Function.prototype.toString` 保护。
+- **时间/轨迹不强复刻**：Trace 日志中的耗时/卡顿属于观测扰动，默认只作顺序证据；仅在证据证明交互轨迹进入证明字段时，按事件类型顺序、点数量级和速度形态生成，不逐点复刻。
+
+---
+
+## 二、工具分工与 TraceChrome MCP 取证准则
+
+```text
+TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
+  ├─ 采集控制：browser_start / browser_navigate / eval_js / wait_for / set_trace_config / browser_stop
+  ├─ 网络报文：get_http_flows / get_request_detail（内核 URLLoader 直读，16MB 压缩体自动解压，带 origin_pid & origin_call_id）
+  │           get_websocket_handshakes / get_websocket_frames
+  ├─ 调用与源码：get_summary / get_call_tree / get_call_detail / get_func_dict / get_script_source
+  └─ 全通道真值：get_records（domtrace / jscall / cookie / storage / event / wasm / entropy）+ get_wasm
+
+本地 Node 补环境观察层（assets/rtproxy.js）
+  └─ rtwatch（轻量宿主 Proxy）+ rt_log + proxylog.jsonl（每次启动覆盖、递增 seq）+ WeakMap fun_to_native
+     + assets/node-v8-undetectable-addon（document.all 原生 V8 undetectable 底座，按需）
+
+最终交付物（任务目录）
+  ├─ code.js（或 runtime/*.code.js）  # 补环境 + // 目标js + 稳定导出 get_xxx(input)
+  ├─ assets/rtproxy.js                 # 项目本地独立代理副本
+  ├─ test.py                           # 真实请求编排、会话状态管理与业务放行验证
+  ├─ param_info.md                     # 参数规格、入口与验证口径（按需）
+  └─ 补环境进展清单.md                 # AI 自动维护的 Checkpoint 状态文件
+```
+
+### TraceChrome MCP 快速取证规则
+1. **强风控/Turnstile/WebGPU 站点首采起手式**：
+   ```json
+   {
+     "url": "https://target.example/",
+     "trace_profile": "full",
+     "headless": false
+   }
+   ```
+   - `headless: false` 启用真机 Metal GPU 且不传 `--headless`，确保 **`navigator.webdriver === false`**；
+   - `trace_profile: "full"` 一次采集全部通道（DOM + `CSSStyleDeclaration` 拦截器 + 宿主对象/集合展开 + 函数级 `jscall` 字典与调用树 + 16MB `http_packet` 自动解压 + `entropy` 熵源 + `exception_throw` 含被 `try/catch` 吞掉的异常 + `storage`/`cookie`/`event`/`wasm`/`websocket`）。
+   - **热循环折叠调优**：默认单函数非顶层调用超过 `320` 次会折叠为 `call_aggregate`（顶层根调用永不折叠，内部触发的所有 DOM/网络/新函数副作用零丢失）；如需对高频函数保留更多单步明细，在 `browser_start` 的 `extra_env` 中传 `{"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}`（或 `"0"` 彻底关闭折叠）。
+2. **禁止盲扫大日志**：永远先调 `get_summary()` → 再用 `get_http_flows` / `get_call_tree` / `get_call_detail` / `get_records(filters=...)` 按锚点取证；需要完整展开字段、完整参数或完整调用栈时，`get_records` 传 `mode: "raw"`。对超大本地目录也可用 `scripts/trace_query.py` 做 `search / range / get` 无损复取。
+
+---
+
+## 三、标准执行闭环
+
+```text
+0. 读取/初始化 补环境进展清单.md（续跑直接从上次 checkpoint 恢复）
+1. 盘点本地文件与目标说明（target_info.md / param_info.md / 目标.txt）→ 判定任务类型
+2. 安全产品强制命中识别：遇同类特征先读 references/products/index.md → 只读命中的产品文档
+3. 通过 TraceChrome MCP（或已有 trace_root）还原完整请求链、目标 JS、动态 eval、入参、生成入口与成功口径
+4. 复制 assets/rtproxy.js 到任务目录，按固定宿主大区建立 code.js（// 目标js 分界 + get_xxx(input)）
+5. 进入最小补环境迭代闭环：
+   node code.js → 看异常与 proxylog.jsonl 缺口
+   → 用 TraceChrome get_records / get_call_detail / get_func_dict 回证真实浏览器外观与返回值
+   → 按最小差异补入对应大区（紧跟 fun_to_native）
+   → 一旦能出值立刻用 test.py 发真实请求做请求面 diff 验证
+   → 更新 补环境进展清单.md（checkpoint）
+6. 若为验证码任务，调用 assets/captcha_vision_recognize.py 做图片层识别，并走完“初始化→题面→校验→凭证注入→原业务放行”闭环
+7. 收敛验证、清理临时诊断代码并交付 code.js / test.py / param_info.md / 补环境进展清单.md
+```
+
+---
+
+## 四、按需阅读模块索引（不要一次性全量加载）
+
+按当前所处阶段只读对应文档：
+
+### 核心取证与工具规范
+- `references/tracechrome-mcp-tools.md`：TraceChrome MCP 21 工具用法、7 档 `trace_profile`、`extra_env` 调优、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
+- `references/tool-boundaries.md`：TraceChrome MCP、`rtproxy.js`、`code.js`、`test.py` 之间的严格职责边界
+- `references/scope-rules.md`：任务作用范围与文件改动边界
+- `references/progress-checklist.md`：`补环境进展清单.md` 的标准结构与 Checkpoint 写法
+
+### 分阶段工作流
+- `references/workflow-input-baseline.md`：阶段 0-3（续跑恢复、任务盘点、目标分类、VMP/版本风险评估与请求链基线）
+- `references/workflow-trace-env-evidence.md`：阶段 4-6（证据链抽取、宿主大区落位、Node `rtproxy.js` 补环境迭代闭环）
+- `references/workflow-codejs-verify-escalate.md`：阶段 7-11（`code.js` 收敛、`test.py` 真实请求联调、失败归因、升级诊断与交付）
+- `references/workflow-payload-evidence-gate.md`：密文/payload 外部边界诊断门禁
+- `references/workflow-fingerprint-profile-switching.md` & `references/workflow-noise-experiments.md`：指纹配置切换与降噪对照实验
+- `references/param-pause-notes.md`：`param_info.md` 模板、暂停边界与关键注意事项
+
+### 专项场景（命中时读取）
+- **安全产品知识库**：`references/products/index.md`（强制首读索引，命中后只读 `references/products/<product>.md`）
+- **全验证码与挑战**：`references/workflow-captcha-chain.md`、`references/workflow-captcha-unified.md`；按题型选读 `workflow-slider-captcha.md`（滑块/旋转）、`workflow-click-grid-behavior-captcha.md`（点选/宫格/行为/隐形）、`captcha-env-matrix.md`、`captcha-failure-taxonomy.md`、`captcha-vision-guidelines.md`、`captcha-artifact-schema.md`、`trace-captcha-artifact-extraction.md`
+- **登录态状态型业务流**：`references/workflow-stateful-business-flow.md`
+- **WebSocket / 长连接协议流**：`references/workflow-websocket-business-flow.md`
+- **WebAssembly 目标**：`references/wasm-handling-checklist.md`
+
+### Node 补环境标准与 DOM/BOM 对象语义库
+- `references/environment-structure.md`：`code.js` 固定宿主大区组织模板（`window`/`document`/`location`/`navigator`/`screen`/`history`/`storage`/`performance`）
+- `references/environment-hard-standards.md`、`references/environment-detection-checklist.md`、`references/prototype-chain-template.md`：原型链、descriptor、检测面与 `document.all` / iframe / Worker 验收硬标准
+- `references/env-object-knowledge-base.md`：具体对象补入时按需查阅 `references/env-objects/*.md`（21 份标准 Web API 语义卡）
+
+### 随包可执行资产
+- `assets/rtproxy.js`：Node 补环境只读代理底座（含 `proxylog.jsonl`、`rtwatch`、`rt_log`、`WeakMap` 版 `fun_to_native`）；使用前复制到任务目录 `assets/rtproxy.js`
+- `assets/native_to_string.js`：独立 WeakMap `Function.prototype.toString` 保护模块
+- `assets/node-v8-undetectable-addon/`：原生 V8 `MarkAsUndetectable()` 扩展（解决 `typeof document.all === 'undefined'` 检测）
+- `assets/captcha_vision_recognize.py`：OpenAI-compatible 视觉 API 验证码图片识别脚本
+- `scripts/trace_query.py`：离线超大 Trace JSONL 的 `index / search / range / get` 无损检索工具
