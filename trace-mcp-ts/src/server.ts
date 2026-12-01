@@ -18,6 +18,7 @@ import "./tools/trace";
 import "./tools/net";
 import "./tools/session_tools";
 import "./tools/wasm";
+import "./tools/analysis";
 import { version } from "./version";
 
 export const PROTOCOL_VERSION = "2024-11-05";
