@@ -56,12 +56,12 @@ description: >-
 ## 二、工具分工与 TraceChrome MCP 取证准则
 
 ```text
-TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
-  ├─ 采集控制：browser_start / browser_navigate / eval_js / wait_for / set_trace_config / browser_stop
-  ├─ 网络报文：get_http_flows / get_request_detail（内核 URLLoader 直读，16MB 压缩体自动解压，带 origin_pid & origin_call_id）
-  │           get_websocket_handshakes / get_websocket_frames
-  ├─ 调用与源码：get_summary / get_call_tree / get_call_detail / get_func_dict / get_script_source
-  └─ 全通道真值：get_records（domtrace / jscall / cookie / storage / event / wasm / entropy）+ get_wasm
+TraceChrome MCP（29 个工具，Chromium 内核级无侵入取证）
+  ├─ 采集控制：browser_start / browser_navigate / eval_js / wait_for（total_flow_count/new_flow_count）/ set_trace_config / browser_stop
+  ├─ 网络报文：get_http_flows（精简 compact + fields/where）/ get_request_detail（body: text|base64|none|save）/ get_websocket_handshakes / get_websocket_frames
+  ├─ 调用与源码：get_summary（含 http_packet 与 realms）/ get_call_tree（支持 roots_only）/ get_call_detail（含 root scheduled_by）/ get_func_dict / list_scripts / get_script_source（支持 byte_range & around_col）
+  ├─ 高阶聚合诊断：get_api_footprint（按 Realm 聚合宿主 API）/ get_roots / get_root_causes / get_exceptions（签名去重）/ diff_sessions / get_messages（postMessage 跨 Realm 关联）/ snapshot_scripts
+  └─ 全通道真值：get_records（mode: compact|raw|aggregate|timeline + Realm 标注 + fields/where）+ get_wasm
 
 本地 Node 补环境观察层（assets/rtproxy.js）
   └─ rtwatch（轻量宿主 Proxy）+ rt_log + proxylog.jsonl（每次启动覆盖、递增 seq）+ WeakMap fun_to_native
@@ -87,7 +87,7 @@ TraceChrome MCP（21 个工具，Chromium 内核级无侵入取证）
    - `headless: false` 启用真机 Metal GPU 且不传 `--headless`，确保 **`navigator.webdriver === false`**；
    - `trace_profile: "full"` 一次采集全部通道（DOM + `CSSStyleDeclaration` 拦截器 + 宿主对象/集合展开 + 函数级 `jscall` 字典与调用树 + 16MB `http_packet` 自动解压 + `entropy` 熵源 + `exception_throw` 含被 `try/catch` 吞掉的异常 + `storage`/`cookie`/`event`/`wasm`/`websocket`）。
    - **热循环折叠调优**：默认单函数非顶层调用超过 `320` 次会折叠为 `call_aggregate`（顶层根调用永不折叠，内部触发的所有 DOM/网络/新函数副作用零丢失）；如需对高频函数保留更多单步明细，在 `browser_start` 的 `extra_env` 中传 `{"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}`（或 `"0"` 彻底关闭折叠）。
-2. **禁止盲扫大日志**：永远先调 `get_summary()` → 再用 `get_http_flows` / `get_call_tree` / `get_call_detail` / `get_records(filters=...)` 按锚点取证；需要完整展开字段、完整参数或完整调用栈时，`get_records` 传 `mode: "raw"`。对超大本地目录也可用 `scripts/trace_query.py` 做 `search / range / get` 无损复取。
+2. **小输出优先（禁止盲扫大日志）**：遵循 `get_summary()`（查看全通道含 `http_packet` 与 `realms`）→ `get_api_footprint` / `get_records(mode="aggregate")` / `list_scripts` / `get_exceptions(dedupe=true)` / `get_http_flows(fields=[...])` → 单条 `get_call_detail` / `get_request_detail(body="text"|"save")` / `get_script_source(byte_range/around_col)`。需要完整展开字段、完整参数或完整调用栈时，`get_records` 传 `mode: "raw"`。对超大本地目录也可用 `scripts/trace_query.py` 做 `search / range / get` 无损复取。
 
 ---
 

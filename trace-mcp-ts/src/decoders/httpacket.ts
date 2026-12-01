@@ -74,7 +74,7 @@ const INDEX_ALIASES: Array<[string, string]> = [
 ];
 
 export function indexRowToFlow(rec: Rec): Rec {
-  /** index 行原版字段 → get_http_flows 行（snake_case，双名并存）。 */
+  /** index 行原版字段 → get_http_flows full 行（snake_case，双名并存）。 */
   const row: Rec = { ...rec };
   for (const [src, dst] of INDEX_ALIASES) {
     if (src in rec) row[dst] = rec[src];
@@ -86,6 +86,112 @@ export function indexRowToFlow(rec: Rec): Rec {
   row["body_sha256"] = rec["responseSha256"];
   row["origin"] = "urlloader";
   return row;
+}
+
+export function indexRowToCompactFlow(rec: Rec): Rec {
+  /** P0-3: 精简 compact 流视图（61 条流 ~18KB；完整字段传 mode='full'）。 */
+  const out: Rec = {
+    request_key: rec["requestId"],
+    method: rec["method"],
+    url: rec["url"],
+    status: rec["status"],
+    duration_ms: rec["durationMs"] ?? null,
+  };
+  if (rec["originPid"]) out["origin_pid"] = rec["originPid"];
+  if (rec["originCallId"]) out["origin_call_id"] = rec["originCallId"];
+  if (rec["correlationStatus"] !== undefined && rec["correlationStatus"] !== null) {
+    out["capture_status"] = rec["correlationStatus"];
+  }
+  if (rec["bytes"] !== undefined || rec["responseBytes"] !== undefined) {
+    out["resp_bytes"] = rec["bytes"] ?? rec["responseBytes"];
+  }
+  if (rec["contentType"]) out["content_type"] = rec["contentType"];
+  if (rec["fromCache"]) out["from_cache"] = true;
+  if (rec["fromServiceWorker"]) out["from_service_worker"] = true;
+  if (rec["redirectHop"]) out["redirect_hops"] = rec["redirectHop"];
+  if (rec["netError"]) out["net_error"] = rec["netError"];
+  if (rec["responseSha256"]) out["body_sha256"] = rec["responseSha256"];
+  return out;
+}
+
+/** P0-4: get_summary 的 http_packet 分区汇总。 */
+export function summarizeHttpPackets(traceRoot: string): Rec | null {
+  const idx = indexPath(traceRoot);
+  if (!fs.existsSync(idx)) return null;
+  const rows = readIndex(traceRoot);
+  let totalBytes = 0;
+  try {
+    totalBytes += fs.statSync(idx).size;
+  } catch { /* ignore */ }
+  const dir = httpPacketDir(traceRoot);
+  let packetFilesBytes = 0;
+  let packetFileCount = 0;
+  try {
+    for (const fn of fs.readdirSync(dir)) {
+      if (!fn.endsWith(".http_packet.json")) continue;
+      packetFileCount += 1;
+      try {
+        packetFilesBytes += fs.statSync(path.join(dir, fn)).size;
+      } catch { /* ignore */ }
+    }
+  } catch { /* ignore */ }
+
+  const statusHist = new Map<string, number>();
+  const hostCounts = new Map<string, number>();
+  const captureHist = new Map<string, number>();
+  const originPids = new Set<number>();
+  let minTs = Infinity;
+  let maxTs = -Infinity;
+
+  for (const r of rows) {
+    const st = String(r["status"] ?? "unknown");
+    statusHist.set(st, (statusHist.get(st) || 0) + 1);
+
+    const cs = String(r["correlationStatus"] ?? "unknown");
+    captureHist.set(cs, (captureHist.get(cs) || 0) + 1);
+
+    const opid = r["originPid"];
+    if (typeof opid === "number" && opid > 0) originPids.add(opid);
+
+    const sMs = r["startMs"];
+    const eMs = r["endMs"];
+    if (typeof sMs === "number" && sMs > 0) {
+      if (sMs < minTs) minTs = sMs;
+      if (sMs > maxTs) maxTs = sMs;
+    }
+    if (typeof eMs === "number" && eMs > 0 && eMs > maxTs) maxTs = eMs;
+
+    const u = String(r["url"] || "");
+    let host = "";
+    try {
+      host = new URL(u).host;
+    } catch {
+      host = u.slice(0, 48);
+    }
+    if (host) hostCounts.set(host, (hostCounts.get(host) || 0) + 1);
+  }
+
+  const toSortedObj = (m: Map<string, number>, cap = 50): Rec => {
+    const o: Rec = {};
+    [...m.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .slice(0, cap)
+      .forEach(([k, v]) => { o[k] = v; });
+    return o;
+  };
+
+  return {
+    packets: rows.length,
+    packet_files: packetFileCount,
+    total_bytes: totalBytes + packetFilesBytes,
+    index_bytes: totalBytes,
+    status_histogram: toSortedObj(statusHist),
+    by_host: toSortedObj(hostCounts, 30),
+    capture_status_histogram: toSortedObj(captureHist),
+    origin_pid_set: [...originPids].sort((a, b) => a - b),
+    ts_range: minTs <= maxTs ? [minTs, maxTs] : null,
+    index_file: idx,
+  };
 }
 
 export interface HttpFlowsFilter {
@@ -110,7 +216,7 @@ export class HttpFlows {
     return new HttpFlows(traceRoot, readIndex(traceRoot));
   }
 
-  filter(filters?: HttpFlowsFilter): Rec[] {
+  filter(filters?: HttpFlowsFilter, mode: "compact" | "full" = "compact"): Rec[] {
     const fl = filters || {};
     const out: Rec[] = [];
     for (const r of this.rows) {
@@ -121,7 +227,7 @@ export class HttpFlows {
       if (fl.from_service_worker !== undefined &&
           !!r["fromServiceWorker"] !== fl.from_service_worker) continue;
       if (fl.origin_call_id !== undefined && r["originCallId"] !== fl.origin_call_id) continue;
-      out.push(indexRowToFlow(r));
+      out.push(mode === "full" ? indexRowToFlow(r) : indexRowToCompactFlow(r));
     }
     return out;
   }
@@ -212,13 +318,83 @@ function tryDecompress(rawBuf: Buffer, encoding: string): { buf: Buffer; from: s
   return { buf: rawBuf, from: null };
 }
 
+export type BodyMode = "text" | "base64" | "none" | "save";
+
+/** 解析单包响应体为统一明文/字节缓冲（一次解压，供 packetDetail 与 snapshot_scripts 复用）。 */
+export function resolveResponseBodyBuffer(pkt: Rec, rb: Rec): {
+  buf: Buffer | null;
+  text: string | null;
+  base64Raw: string | null;
+  decompressedFrom: string | null;
+} {
+  const encoding = resolveEncoding(pkt, rb);
+  const b64 = typeof rb["base64"] === "string" && rb["base64"].length > 0 ? rb["base64"] : null;
+
+  // 1. 内核已解压的明文优先
+  if (rb["decompressedText"] !== undefined && rb["decompressedText"] !== null) {
+    const dt = String(rb["decompressedText"]);
+    return {
+      buf: Buffer.from(dt, "utf8"),
+      text: dt,
+      base64Raw: b64,
+      decompressedFrom: encoding || "kernel",
+    };
+  }
+
+  // 2. base64 字节解码并按需解压（含 zstd/br/gzip/deflate）
+  if (b64) {
+    try {
+      let rawBuf: Buffer = Buffer.from(b64, "base64");
+      let from: string | null = null;
+      if (rb["isContentEncoded"] !== false && (encoding || (rawBuf.length >= 4 && rawBuf[0] === 0x28 && rawBuf[1] === 0xb5))) {
+        const dec = tryDecompress(rawBuf, encoding);
+        rawBuf = dec.buf;
+        from = dec.from;
+      }
+      return {
+        buf: rawBuf,
+        text: rawBuf.toString("utf8"),
+        base64Raw: b64,
+        decompressedFrom: from,
+      };
+    } catch {
+      /* fallback to text */
+    }
+  }
+
+  // 3. 纯 text 字段（含 latin1 容错）
+  if (rb["text"] !== undefined && rb["text"] !== null) {
+    let text = String(rb["text"]);
+    let from: string | null = null;
+    if (pkt["_parsed_latin1"] && rb["isContentEncoded"] !== false) {
+      const rawBuf = Buffer.from(text, "latin1");
+      const dec = tryDecompress(rawBuf, encoding || "br");
+      if (dec.from) {
+        from = dec.from;
+        text = dec.buf.toString("utf8");
+      }
+    }
+    return {
+      buf: Buffer.from(text, "utf8"),
+      text,
+      base64Raw: b64,
+      decompressedFrom: from,
+    };
+  }
+
+  return { buf: null, text: null, base64Raw: b64, decompressedFrom: null };
+}
+
 export function packetDetail(
   traceRoot: string,
   indexRec: Rec,
   includeBody = true,
   bodyMaxBytes = 16384,
+  bodyMode?: BodyMode,
+  saveTo?: string,
 ): Rec {
-  const detail = indexRowToFlow(indexRec);
+  const mode: BodyMode = bodyMode ?? (includeBody ? "text" : "none");
+  const detail = indexRowToCompactFlow(indexRec);
   const pkt = readPacket(traceRoot, String(indexRec["file"] || ""));
   if (pkt !== null) {
     const params = (pkt["params"] || {}) as Rec;
@@ -238,20 +414,18 @@ export function packetDetail(
       status_text: meta["statusText"],
       http_version: meta["httpVersion"],
     };
-    detail["params"] = {
-      query: params["query"],
-      post_text: params["postText"],
-      post_json: params["postJson"],
-      post_form: params["postForm"],
-      post_bytes: params["postBytes"],
-      post_sha256: params["postSha256"],
-    };
-    if (params["postBody"]) {
-      (detail["params"] as Rec)["post_body"] = params["postBody"];
+    const pObj: Rec = {};
+    if (params["query"]) pObj["query"] = params["query"];
+    if (params["postText"]) pObj["post_text"] = String(params["postText"]).slice(0, bodyMaxBytes);
+    if (params["postJson"] !== undefined) pObj["post_json"] = params["postJson"];
+    if (params["postForm"]) pObj["post_form"] = params["postForm"];
+    if (params["postBytes"] !== undefined) pObj["post_bytes"] = params["postBytes"];
+    if (params["postSha256"]) pObj["post_sha256"] = params["postSha256"];
+    if (params["postBody"] && !params["postText"]) pObj["post_body"] = String(params["postBody"]).slice(0, bodyMaxBytes);
+    if (params["postBodyBase64"] && mode === "base64") {
+      pObj["post_body_base64"] = String(params["postBodyBase64"]).slice(0, bodyMaxBytes);
     }
-    if (params["postBodyBase64"]) {
-      (detail["params"] as Rec)["post_body_base64"] = params["postBodyBase64"];
-    }
+    detail["params"] = pObj;
     detail["timing"] = {
       start_ms: meta["startMs"],
       end_ms: meta["endMs"],
@@ -267,8 +441,10 @@ export function packetDetail(
     if ("securityState" in meta) detail["security_state"] = meta["securityState"];
     if ("netError" in meta) detail["net_error"] = meta["netError"];
     detail["devtools_request_id"] = meta["devtoolsRequestId"];
-    if (includeBody) {
+
+    if (mode !== "none") {
       const body: Rec = {
+        mode,
         kind: rb["kind"],
         content_type: rb["contentType"],
         charset: rb["charset"],
@@ -281,45 +457,34 @@ export function packetDetail(
       if (Array.isArray(rb["compressionEncodings"])) {
         body["compression_encodings"] = rb["compressionEncodings"];
       }
-      if (rb["decompressedText"] !== undefined && rb["decompressedText"] !== null) {
-        const dt = String(rb["decompressedText"]);
-        body["decompressed_text"] = dt.slice(0, bodyMaxBytes);
-        body["decompressed_text_truncated"] = dt.length > bodyMaxBytes;
+      const resolved = resolveResponseBodyBuffer(pkt, rb);
+      if (resolved.decompressedFrom) {
+        body["decompressed_from"] = resolved.decompressedFrom;
       }
-      const encoding = resolveEncoding(pkt, rb);
-      if (rb["base64"]) {
-        const b64 = String(rb["base64"]);
-        body["base64"] = b64.slice(0, bodyMaxBytes);
-        body["base64_truncated"] = b64.length > bodyMaxBytes;
-        try {
-          let rawBuf: Buffer = Buffer.from(b64, "base64");
-          if (encoding && rb["isContentEncoded"] !== false) {
-            const dec = tryDecompress(rawBuf, encoding);
-            rawBuf = dec.buf;
-            if (dec.from) body["decompressed_from"] = dec.from;
-          }
-          const previewText = rawBuf.subarray(0, bodyMaxBytes).toString("utf8");
-          body["decoded_preview"] = previewText;
-          if ((rb["text"] === undefined || rb["text"] === null) && body["decompressed_from"]) {
-            body["text"] = previewText;
-            body["text_truncated"] = rawBuf.length > bodyMaxBytes;
-          }
-        } catch {
-          body["decoded_preview"] = null;
+
+      if (mode === "save") {
+        const reqKey = String(indexRec["requestId"] || "body").replace(/[^a-zA-Z0-9_.-]/g, "_");
+        const outPath = saveTo
+          ? path.resolve(saveTo)
+          : path.join(traceRoot, "_saved_bodies", `${reqKey}.bin`);
+        fs.mkdirSync(path.dirname(outPath), { recursive: true });
+        const outBuf = resolved.buf || Buffer.alloc(0);
+        fs.writeFileSync(outPath, outBuf);
+        body["saved_path"] = outPath;
+        body["saved_bytes"] = outBuf.length;
+      } else if (mode === "base64") {
+        const b64Out = resolved.base64Raw ?? (resolved.buf ? resolved.buf.toString("base64") : "");
+        body["base64"] = b64Out.slice(0, bodyMaxBytes);
+        body["base64_truncated"] = b64Out.length > bodyMaxBytes;
+      } else {
+        // mode === "text": 单份明文输出（消除原 text + decompressed_text + base64 + decoded_preview 3x 重复）
+        if (resolved.text !== null) {
+          body["text"] = resolved.text.slice(0, bodyMaxBytes);
+          body["text_truncated"] = resolved.text.length > bodyMaxBytes;
+          body["text_total_chars"] = resolved.text.length;
+        } else {
+          body["text"] = null;
         }
-      }
-      if (rb["text"] !== undefined && rb["text"] !== null) {
-        let text = String(rb["text"]);
-        if (pkt["_parsed_latin1"] && rb["isContentEncoded"] !== false) {
-          const rawBuf = Buffer.from(text, "latin1");
-          const dec = tryDecompress(rawBuf, encoding || "br");
-          if (dec.from) {
-            body["decompressed_from"] = dec.from;
-            text = dec.buf.toString("utf8");
-          }
-        }
-        body["text"] = text.slice(0, bodyMaxBytes);
-        body["text_truncated"] = text.length > bodyMaxBytes;
       }
       detail["response_body"] = body;
     }

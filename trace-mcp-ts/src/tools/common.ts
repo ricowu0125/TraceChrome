@@ -1,10 +1,15 @@
-/** 工具注册表 + 公共约束（设计文档 §4 / §7.3）——Python 版 1:1 移植。
+/** 工具注册表 + 公共约束（设计文档 §4 / §7.3）
  *
  * 分页硬上限 500 条 / 单响应文本 256KB；compact 截断 value/stack（80 字符 /
  * top-1 帧）+ truncated 标记；返回 structuredContent（JSON）+ 文本渲染。
  *
- * handler 双态：同步或 async（CDP 面）——callToolSync 统一 await。
+ * P0-3 / P2-5 增强：
+ * - 通用字段投影 `fields` / `max_bytes_per_field` / `where`
+ * - 超限自动落盘到 `<trace_root>/_mcp_overflow/` 并回显字段级体积归因 + jq / trace_query.py 命令
  */
+import * as fs from "fs";
+import * as path from "path";
+
 export const HARD_LIMIT = 500;
 export const DEFAULT_LIMIT = 50;
 export const MAX_TEXT_BYTES = 256 * 1024;
@@ -86,19 +91,202 @@ export function compactRecord(
   return out;
 }
 
-export function enforceTextBudget(obj: unknown): {
+// ---------------------------------------------------------------- P0-3: where / fields / max_bytes_per_field
+function getByDotPath(obj: Record<string, any>, dotPath: string): unknown {
+  if (dotPath in obj) return obj[dotPath];
+  const parts = dotPath.split(".");
+  let cur: any = obj;
+  for (const p of parts) {
+    if (cur === null || cur === undefined || typeof cur !== "object") return undefined;
+    cur = cur[p];
+  }
+  return cur;
+}
+
+function setByDotPath(target: Record<string, any>, dotPath: string, val: unknown): void {
+  const parts = dotPath.split(".");
+  let cur = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const k = parts[i];
+    if (typeof cur[k] !== "object" || cur[k] === null) cur[k] = {};
+    cur = cur[k];
+  }
+  cur[parts[parts.length - 1]] = val;
+}
+
+function clampFieldValue(val: unknown, maxBytes: number): unknown {
+  if (maxBytes <= 0) return val;
+  if (typeof val === "string") {
+    if (byteLength(val) <= maxBytes) return val;
+    const sliced = Buffer.from(val, "utf8").subarray(0, maxBytes).toString("utf8");
+    return `${sliced}…[truncated to ${maxBytes}B of ${byteLength(val)}B]`;
+  }
+  if (val !== null && typeof val === "object") {
+    const s = JSON.stringify(val);
+    if (byteLength(s) <= maxBytes) return val;
+    return `${s.slice(0, maxBytes)}…[truncated JSON ${byteLength(s)}B]`;
+  }
+  return val;
+}
+
+/**
+ * Simple `where` predicate filter for record/flow arrays.
+ * Supports:
+ * - `{ field: exactVal }` (equality)
+ * - `{ field: { contains: "substr" } }` (substring match)
+ * - `{ field: { in: [...] } }` (membership)
+ * - `{ field: { gte: n, lte: m, ne: v } }`
+ */
+export function matchWhere(
+  item: Record<string, any>,
+  where?: Record<string, any> | null,
+): boolean {
+  if (!where || typeof where !== "object") return true;
+  for (const [key, cond] of Object.entries(where)) {
+    const val = getByDotPath(item, key);
+    if (cond !== null && typeof cond === "object" && !Array.isArray(cond)) {
+      if ("contains" in cond) {
+        if (!String(val ?? "").includes(String(cond.contains))) return false;
+      }
+      if ("in" in cond && Array.isArray(cond.in)) {
+        if (!cond.in.includes(val)) return false;
+      }
+      if ("ne" in cond) {
+        if (val === cond.ne) return false;
+      }
+      if ("gte" in cond) {
+        if (typeof val !== "number" || val < Number(cond.gte)) return false;
+      }
+      if ("lte" in cond) {
+        if (typeof val !== "number" || val > Number(cond.lte)) return false;
+      }
+      if ("eq" in cond) {
+        if (val !== cond.eq) return false;
+      }
+    } else if (Array.isArray(cond)) {
+      if (!cond.includes(val)) return false;
+    } else {
+      if (val !== cond) return false;
+    }
+  }
+  return true;
+}
+
+export function applyWhere<T extends Record<string, any>>(
+  items: T[],
+  where?: Record<string, any> | null,
+): T[] {
+  if (!where || typeof where !== "object" || Object.keys(where).length === 0) return items;
+  return items.filter((item) => matchWhere(item, where));
+}
+
+export function projectObject(
+  obj: Record<string, any>,
+  fields?: string[] | null,
+  maxBytesPerField?: number | null,
+): Record<string, any> {
+  const cap = typeof maxBytesPerField === "number" && maxBytesPerField > 0 ? maxBytesPerField : 0;
+  if (Array.isArray(fields) && fields.length > 0) {
+    const out: Record<string, any> = {};
+    for (const f of fields) {
+      const v = getByDotPath(obj, f);
+      if (v !== undefined) {
+        setByDotPath(out, f, cap > 0 ? clampFieldValue(v, cap) : v);
+      }
+    }
+    return out;
+  }
+  if (cap > 0) {
+    const out: Record<string, any> = {};
+    for (const [k, v] of Object.entries(obj)) {
+      out[k] = clampFieldValue(v, cap);
+    }
+    return out;
+  }
+  return obj;
+}
+
+export function projectItems(
+  items: Array<Record<string, any>>,
+  fields?: string[] | null,
+  maxBytesPerField?: number | null,
+): Array<Record<string, any>> {
+  const hasFields = Array.isArray(fields) && fields.length > 0;
+  const hasCap = typeof maxBytesPerField === "number" && maxBytesPerField > 0;
+  if (!hasFields && !hasCap) return items;
+  return items.map((it) => projectObject(it, fields, maxBytesPerField));
+}
+
+// ---------------------------------------------------------------- P0-3 & P2-5: Budget & Overflow Hints
+export interface ResultBudgetOptions {
+  traceRoot?: string;
+  toolName?: string;
+  maxBytes?: number;
+}
+
+function measureTopFields(obj: unknown): Array<{ field: string; bytes: number }> {
+  if (!obj || typeof obj !== "object" || Array.isArray(obj)) return [];
+  const entries: Array<{ field: string; bytes: number }> = [];
+  for (const [k, v] of Object.entries(obj as Record<string, unknown>)) {
+    try {
+      entries.push({ field: k, bytes: byteLength(JSON.stringify(v)) });
+    } catch { /* ignore */ }
+  }
+  return entries.sort((a, b) => b.bytes - a.bytes).slice(0, 5);
+}
+
+export function enforceTextBudget(obj: unknown, opts?: ResultBudgetOptions): {
   structuredContent: unknown; truncated: boolean;
 } {
-  /** 响应文本超 256KB 时截断 + truncated 标记 + 收窄提示。 */
+  /** 响应文本超上限时截断 + 字段级体积归因 + 可选落盘 + jq/trace_query.py 命令提示。 */
+  const maxBytes = opts?.maxBytes && opts.maxBytes > 1024 ? opts.maxBytes : MAX_TEXT_BYTES;
   const text = renderText(obj);
-  if (byteLength(text) <= MAX_TEXT_BYTES) {
+  const totalBytes = byteLength(text);
+  if (totalBytes <= maxBytes) {
     return { structuredContent: obj, truncated: false };
   }
+
+  const largestFields = measureTopFields(obj);
+  let savedPath: string | null = null;
+  if (opts?.traceRoot) {
+    try {
+      const dir = path.join(opts.traceRoot, "_mcp_overflow");
+      fs.mkdirSync(dir, { recursive: true });
+      const tag = (opts.toolName || "result").replace(/[^a-zA-Z0-9_-]/g, "_");
+      savedPath = path.join(dir, `${tag}_${Date.now()}.json`);
+      fs.writeFileSync(savedPath, text, "utf8");
+    } catch {
+      savedPath = null;
+    }
+  }
+
+  const topField = largestFields[0]?.field || "records";
+  const commands: Record<string, string> = {};
+  if (savedPath) {
+    commands["jq_keys"] = `jq 'keys' "${savedPath}"`;
+    commands["jq_slice"] = `jq '.${topField}[:10]' "${savedPath}"`;
+  }
+  if (opts?.traceRoot) {
+    commands["trace_query_search"] =
+      `python3 scripts/trace_query.py search "${opts.traceRoot}" --query "<keyword>" --limit 30`;
+    commands["trace_query_index"] =
+      `python3 scripts/trace_query.py index "${opts.traceRoot}" --url "<substr>"`;
+  }
+
+  const previewCap = Math.min(maxBytes, 16384);
   return {
     structuredContent: {
       truncated: true,
-      hint: "response exceeded 256KB; narrow filters or reduce limit",
-      partial: text.slice(0, MAX_TEXT_BYTES),
+      truncated_reason: `serialized response (${totalBytes} bytes) exceeded budget (${maxBytes} bytes)`,
+      total_bytes: totalBytes,
+      budget_bytes: maxBytes,
+      largest_fields: largestFields,
+      ...(savedPath ? { saved_path: savedPath } : {}),
+      hint:
+        "Small-output-first workflow: get_summary -> get_api_footprint / get_records(mode='aggregate') / list_scripts -> single detail. " +
+        "Pass fields:[...], max_bytes_per_field, where:{...}, smaller limit, or body:'save' to stay under budget.",
+      ...(Object.keys(commands).length > 0 ? { inspect_commands: commands } : {}),
+      partial: text.slice(0, previewCap),
     },
     truncated: true,
   };
@@ -108,9 +296,9 @@ export function renderText(obj: unknown): string {
   return JSON.stringify(obj, null, 1);
 }
 
-export function makeResult(obj: unknown): Record<string, any> {
+export function makeResult(obj: unknown, opts?: ResultBudgetOptions): Record<string, any> {
   /** MCP tool 返回：structuredContent(JSON) + text 渲染。 */
-  const budget = enforceTextBudget(obj);
+  const budget = enforceTextBudget(obj, opts);
   const finalObj = budget.truncated ? budget.structuredContent : obj;
   return { structuredContent: finalObj, text: renderText(finalObj) };
 }

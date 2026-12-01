@@ -4,4 +4,5 @@ import "./trace";
 import "./net";
 import "./session_tools";
 import "./wasm";
+import "./analysis";
 export { TOOLS, ToolError } from "./common";

@@ -5,8 +5,10 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as hp from "../decoders/httpacket";
+import { loadContextRegistry, enrichRecordWithRealm } from "../decoders/context";
 import {
   ToolError, clampLimit, decodeCursor, encodeCursor, makeResult, tool,
+  applyWhere, projectItems, projectObject,
 } from "./common";
 import { getMgr, sessionOf, cdpFor } from "./control";
 import type { Session } from "../session";
@@ -28,11 +30,10 @@ function directOrCdp(s: Session, backend?: string | null):
 
 tool(
   "get_http_flows",
-  "Flow-level HTTP list (redirect chains aggregated). MCP-3: URLLoader " +
-  "direct-read backend (http_packet/index.jsonl) — origin_call_id/" +
-  "capture_status available, zero CDP visibility. Falls back to CDP " +
-  "Network (origin:cdp, Network.enable detectability cost) when the " +
-  "direct-read files are absent; backend='cdp' forces the fallback.",
+  "Flow-level HTTP list (redirect chains aggregated). Default mode='compact' " +
+  "outputs lean essential columns (request_key/method/url/status/duration_ms/" +
+  "origin_pid/origin_call_id/capture_status/realm_kind) so 60+ flows stay <15KB. " +
+  "Supports fields/where/max_bytes_per_field; pass mode='full' for all raw index fields.",
   {
     type: "object",
     properties: {
@@ -49,6 +50,9 @@ tool(
           origin_call_id: { type: "integer" },
         },
       },
+      where: { type: "object", description: "generic field filter (exact / {contains} / {in} / {gte,lte,ne})" },
+      fields: { type: "array", items: { type: "string" }, description: "project only these fields" },
+      max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes" },
       cursor: { type: "string" },
       limit: { type: "integer", default: 50 },
       mode: { type: "string", enum: ["compact", "full"], default: "compact" },
@@ -58,24 +62,40 @@ tool(
   const s = sessionOf(args, mgr || getMgr());
   const [source, cli] = directOrCdp(s, args["backend"]);
   const filters = args["filters"] || {};
+  const mode: "compact" | "full" = args["mode"] === "full" ? "full" : "compact";
+  const where = args["where"] as Record<string, any> | undefined;
+  const fields = args["fields"] as string[] | undefined;
+  const maxBytesPerField = args["max_bytes_per_field"] as number | undefined;
   const limit = clampLimit(args["limit"]);
   const cur = args["cursor"] ? decodeCursor(args["cursor"]) as Rec : {};
   const skip = (cur["skip"] as number) || 0;
 
   if (source === "urlloader") {
-    const out = hp.HttpFlows.load(s.trace_root).filter(filters as hp.HttpFlowsFilter);
-    const page = out.slice(skip, skip + limit);
+    const ctxReg = loadContextRegistry(s.trace_root);
+    let out = hp.HttpFlows.load(s.trace_root)
+      .filter(filters as hp.HttpFlowsFilter, mode)
+      .map((row) => {
+        if ((row["origin_pid"] as number) > 0) {
+          if (mode === "full") return enrichRecordWithRealm(row, ctxReg);
+          const info = ctxReg.inferForRecord(row);
+          return { ...row, realm_kind: info.realm_kind };
+        }
+        return row;
+      });
+    out = applyWhere(out, where);
+    const page = projectItems(out.slice(skip, skip + limit), fields, maxBytesPerField);
     const nextCursor = skip + limit < out.length
       ? encodeCursor({ skip: skip + limit, log: "http_flows" })
       : null;
     return makeResult({
       session_id: s.session_id,
       origin: "urlloader",
+      mode,
       flows: page,
       total: out.length,
       next_cursor: nextCursor,
       truncated: nextCursor !== null,
-    });
+    }, { traceRoot: s.trace_root, toolName: "get_http_flows" });
   }
 
   const c = cli!;
@@ -134,18 +154,26 @@ tool(
 
 tool(
   "get_request_detail",
-  "Full request detail (headers/timing/post body/response body). MCP-3: " +
-  "reads the per-packet http_packet.v1 json directly (body sha256 always " +
-  "full; text/base64 truncated per body_max_bytes). CDP fallback assembles " +
-  "from Network events when direct-read files are absent.",
+  "Full request detail (headers/timing/post body/response body). Body mode " +
+  "selects ONE non-duplicated representation: body='text' (default, auto-decompressed), " +
+  "'base64', 'none', or 'save' (writes body to save_to or <trace_root>/_saved_bodies/ " +
+  "and returns path+sha+size without inlining). Supports fields and max_bytes_per_field.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       backend: { type: "string", enum: ["urlloader", "cdp"] },
       request_key: { type: "string" },
-      include_body: { type: "boolean", default: true },
+      include_body: { type: "boolean", default: true, description: "legacy toggle (overridden by body param if set)" },
+      body: {
+        type: "string",
+        enum: ["text", "base64", "none", "save"],
+        description: "response body mode: single non-duplicated representation or 'save' to disk",
+      },
+      save_to: { type: "string", description: "output file path when body='save' (optional)" },
       body_max_bytes: { type: "integer", default: 16384 },
+      fields: { type: "array", items: { type: "string" }, description: "project only these fields (dot paths supported)" },
+      max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes" },
     },
     required: ["request_key"],
   },
@@ -153,6 +181,10 @@ tool(
   const s = sessionOf(args, mgr || getMgr());
   const [source, cli] = directOrCdp(s, args["backend"]);
   const includeBody = args["include_body"] !== undefined ? !!args["include_body"] : true;
+  const bodyMode = args["body"] as hp.BodyMode | undefined;
+  const saveTo = args["save_to"] as string | undefined;
+  const fields = args["fields"] as string[] | undefined;
+  const maxBytesPerField = args["max_bytes_per_field"] as number | undefined;
   if (source === "urlloader") {
     const flows = hp.HttpFlows.load(s.trace_root);
     const rec = flows.find(args["request_key"]);
@@ -161,9 +193,16 @@ tool(
       throw new ToolError(
         `unknown request_key '${args["request_key"]}' (seen: ${JSON.stringify(seen)})`);
     }
-    return makeResult(hp.packetDetail(
-      s.trace_root, rec, includeBody,
-      Math.min(args["body_max_bytes"] !== undefined ? args["body_max_bytes"] : 16384, 65536)));
+    const detail = hp.packetDetail(
+      s.trace_root,
+      rec,
+      includeBody,
+      Math.min(args["body_max_bytes"] !== undefined ? args["body_max_bytes"] : 16384, 65536),
+      bodyMode,
+      saveTo,
+    );
+    const projected = projectObject(detail, fields, maxBytesPerField);
+    return makeResult(projected, { traceRoot: s.trace_root, toolName: "get_request_detail" });
   }
   const c = cli!;
   await c.enableNetwork();

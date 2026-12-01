@@ -116,3 +116,19 @@
 1. **`search`**：按关键字/接口名/seq/call_id 定位候选 `file:line`；
 2. **`range`**：围绕 `seq` 或 `call_id` 读取连续小窗口上下文；
 3. **`get`**：按 `file:line + json_path` 精确复取原始字段真值用于补环境。
+
+
+## 5. `v0.3.0` 高阶聚合与诊断工具速查（29 工具小输出优先范式）
+
+推荐顺序：`get_summary` → `get_api_footprint` / `list_scripts` / `get_exceptions` / `get_http_flows(fields=[...])` → 单条 detail。
+
+- **`get_api_footprint(pid?, context_id?, realm_kind?, url_contains?, include_samples?)`**：服务端流式扫描 `run.jsonl`，按 Realm（`window`/`iframe`/`worker`/`about_blank`）分组输出全部唯一 `(interface, member, type)` 调用面（单 Realm < 50KB）。
+- **`list_scripts(kind?, url_contains?, pid?)`** + **`get_script_source(sha256, byte_range:[start,end] | around_col:{line,col,radius})`**: 先枚举全部 `script`/`eval`/`worker`/`wasm`/`html`（含 `padding_bytes`、`max_line_len`、`func_id_range`、eval `call_id`），再对超长单行混淆脚本用 `byte_range` 或 `around_col` 精准切片。
+- **`get_records(mode:"aggregate"|"timeline", group_by?, fields?, where?, max_bytes_per_field?)`**：`aggregate` 做服务端分组聚合；`timeline` 输出 `cookie`（关联 `http_packet` `Set-Cookie`/`Cookie` 头）或 `storage` 的有序时间线；所有记录均自动附带 `execution_context_url`、`frame_url`、`realm_kind`。
+- **`get_roots(pid?, time_range?, focus?)`** / **`get_root_causes(pid?, time_range?)`**：列出 root 调用时间线与推断的 `scheduled_by`（`timeout`/`interval`/`event`/`microtask`/`raf`/`script`）；`get_call_detail` 对 root 调用也会自动附带 `scheduled_by`；`get_call_tree` 支持 `roots_only:true` 并在 `focus` 下回显 `filtered_roots`/`total_roots`。
+- **`get_exceptions(pid?, caught?, uncaught?, message_contains?, script_url?, dedupe:true)`**：按签名去重的 `exception_throw` 异常清单。
+- **`get_request_detail(request_key, body:"text"|"base64"|"none"|"save", save_to?, fields?)`**：单选 body 形态消除 3 倍重复；大响应体用 `body:"save"` 直写磁盘返回路径与 SHA256。
+- **`diff_sessions(session_a, session_b, url_contains?)`**：按归一化 URL 对比两次会话脚本/HTML 变更（`changed`/`added`/`removed`）。
+- **`get_messages(pid?, time_range?)`**：关联 `postMessage` 与 `MessageEvent` 收发时间线（`from_context`/`to_context`/`target_origin`/`delivery_latency_ms`）。
+- **`snapshot_scripts(out_dir?, include_evals?, trim_eval_padding?)`**：一键导出当前会话全部脚本/解压 HTML/去空白 eval/Wasm 资产及 `manifest.json`。
+- **`wait_for`**：已修复 URLLoader 直读流计数，支持 `total_flow_count`、`new_flow_count` 与 `match_mode:"any"|"all"`，返回值明确回显 `initial_flow_count`/`total_flow_count`/`new_flow_count` 与 `satisfied_conditions`。

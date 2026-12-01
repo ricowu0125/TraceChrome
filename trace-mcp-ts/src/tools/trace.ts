@@ -6,18 +6,20 @@ import * as jsonlDec from "../decoders/jsonl";
 import { FuncDict, findScriptFile } from "../decoders/dict";
 import { loadFile, pairSlots } from "../decoders/jsct";
 import * as ct from "../decoders/calltree";
+import * as hp from "../decoders/httpacket";
+import { loadContextRegistry, enrichRecordWithRealm, streamLines } from "../decoders/context";
 import type { Session } from "../session";
 import { Tailer, collectLogFiles, pidFromFilename, globSync } from "../tailer";
 import {
   ToolError, clampLimit, compactRecord, decodeCursor, encodeCursor,
-  makeResult, tool, byteLength, TOOLS,
+  makeResult, tool, byteLength, TOOLS, applyWhere, projectItems, matchWhere, truncateText,
 } from "./common";
 import { getMgr, sessionOf } from "./control";
 
 type Args = Record<string, any>;
 type Rec = Record<string, unknown>;
 
-export const LOG_NAMES = ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"];
+export const LOG_NAMES = ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy", "http_packet"];
 
 function logPaths(s: Session, log: string): string[] {
   /** log 名 → 文件列表（domtrace = run.jsonl；其余 = <mod>/ 目录收集）。 */
@@ -33,16 +35,17 @@ function logPaths(s: Session, log: string): string[] {
 
 tool(
   "get_summary",
-  "Summary of all trace logs in the session trace_root: lines/bytes/type " +
-  "histogram/pid set/ts range/last_seq + call stats + file list. ALWAYS call " +
-  "this first before drilling into records.",
+  "Summary of all trace logs in the session trace_root (including http_packet " +
+  "network summary and detected realms): lines/bytes/type histogram/pid set/" +
+  "ts range/last_seq + call stats + file list. Small-output-first workflow: " +
+  "ALWAYS call get_summary first -> then get_api_footprint / get_records(mode='aggregate') / list_scripts -> single detail.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       log: {
         type: "string",
-        enum: ["all", "domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"],
+        enum: ["all", "domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy", "http_packet"],
         default: "all",
       },
     },
@@ -53,6 +56,11 @@ tool(
   const want = args["log"] !== undefined && args["log"] !== null ? args["log"] : "all";
   const names = want === "all" ? LOG_NAMES : [want];
   for (const name of names) {
+    if (name === "http_packet") {
+      const hpSum = hp.summarizeHttpPackets(s.trace_root);
+      if (hpSum) logs["http_packet"] = hpSum;
+      continue;
+    }
     const paths = logPaths(s, name);
     if (paths.length === 0) continue;
     let totalLines = 0;
@@ -122,9 +130,21 @@ tool(
     if (jsctInfo) entry["jsct"] = jsctInfo;
     logs[name] = entry;
   }
+  const ctxReg = loadContextRegistry(s.trace_root);
+  const realms = ctxReg.realms.slice(0, 40).map((r) => ({
+    pid: r.pid,
+    context_id: r.context_id,
+    realm_kind: r.realm_kind,
+    execution_context_url: r.execution_context_url,
+    frame_url: r.frame_url,
+    world: r.world,
+  }));
   return makeResult({
-    session_id: s.session_id, trace_root: s.trace_root, logs,
-  });
+    session_id: s.session_id,
+    trace_root: s.trace_root,
+    logs,
+    ...(realms.length > 0 ? { realms } : {}),
+  }, { traceRoot: s.trace_root, toolName: "get_summary" });
 });
 
 function jsctInfoOf(s: Session): Rec | null {
@@ -153,9 +173,12 @@ function jsctInfoOf(s: Session): Rec | null {
 
 tool(
   "get_records",
-  "Paginated drill-down into a trace log with filters. compact mode folds " +
-  "stack to top-1 frame and truncates value fields to 80 chars; records " +
-  "carry _file/_offset provenance. Cursor = base64 {log, byte_offset, last_seq}.",
+  "Paginated or aggregated drill-down into a trace log with filters and realm " +
+  "enrichment (execution_context_url/frame_url/realm_kind). Modes: " +
+  "'compact' (top-1 stack, 80-char values), 'raw' (full records), " +
+  "'aggregate' (server-side groupBy summary e.g. ['interface','member','type'] " +
+  "with count/firstSeq/lastSeq/sampleArgs/sampleValue), 'timeline' (chronological " +
+  "cookie/storage lifecycle linked to HTTP requests). Supports fields/where/max_bytes_per_field.",
   {
     type: "object",
     properties: {
@@ -173,22 +196,35 @@ tool(
           member: { type: "string" },
           origin_call_id: { type: "integer" },
           pid: { type: "integer" },
+          context_id: { type: "integer" },
+          realm_kind: { type: "string", enum: ["window", "iframe", "worker", "about_blank"] },
           url_contains: { type: "string" },
           since_seq: { type: "integer" },
           text: { type: "string" },
         },
       },
+      group_by: {
+        type: "array",
+        items: { type: "string" },
+        description: "for mode='aggregate': fields to group by (default ['interface','member','type','realm_kind'])",
+      },
+      where: { type: "object", description: "generic field filter (exact / {contains} / {in} / {gte,lte,ne})" },
+      fields: { type: "array", items: { type: "string" }, description: "project only these fields (dot paths supported)" },
+      max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes" },
       cursor: { type: "string" },
       limit: { type: "integer", default: 50 },
-      mode: { type: "string", enum: ["compact", "raw"], default: "compact" },
+      mode: { type: "string", enum: ["compact", "raw", "aggregate", "timeline"], default: "compact" },
     },
   },
 )(function getRecords(this: void, args: Args, mgr?: any): Rec {
   const s = sessionOf(args, mgr || getMgr());
   let log = args["log"] !== undefined && args["log"] !== null ? args["log"] : "domtrace";
   const filters = args["filters"] || {};
-  const limit = clampLimit(args["limit"]);
   const mode = args["mode"] !== undefined && args["mode"] !== null ? args["mode"] : "compact";
+  const where = args["where"] as Record<string, any> | undefined;
+  const fields = args["fields"] as string[] | undefined;
+  const maxBytesPerField = args["max_bytes_per_field"] as number | undefined;
+  const ctxReg = loadContextRegistry(s.trace_root);
 
   let cur: Rec = {};
   if (args["cursor"]) {
@@ -201,7 +237,7 @@ tool(
   }
 
   const paths = logPaths(s, log);
-  if (paths.length === 0) {
+  if (paths.length === 0 && !(mode === "timeline" && log === "cookie" && hp.hasHttpPacket(s.trace_root))) {
     throw new ToolError(`no files for log '${log}' under ${s.trace_root}`);
   }
 
@@ -212,11 +248,279 @@ tool(
   const textFilter = filters["text"];
   const urlFilter = filters["url_contains"];
 
+  // ---- P0-1: server-side aggregate mode ----
+  if (mode === "aggregate") {
+    const groupBy: string[] = Array.isArray(args["group_by"]) && args["group_by"].length > 0
+      ? args["group_by"]
+      : ["interface", "member", "type"];
+    const limit = clampLimit(args["limit"] ?? 200);
+    const buckets = new Map<string, {
+      key: Rec;
+      count: number;
+      first_seq: number | null;
+      last_seq: number | null;
+      sample_args: unknown;
+      sample_value: unknown;
+      execution_context_url: string;
+      frame_url: string;
+      realm_kind: string;
+      pids: Set<number>;
+    }>();
+    let totalMatched = 0;
+
+    for (const p of paths) {
+      streamLines(p, (line) => {
+        const rec = jsonlDec.parseLine(line);
+        if (rec === null) return;
+        const rtype = rec["type"];
+        if (rtype === "trace_init" || rtype === "context_init") return;
+        const enriched = enrichRecordWithRealm(rec, ctxReg);
+        if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+        if (where && !matchWhere(enriched, where)) return;
+        totalMatched += 1;
+
+        const keyObj: Rec = {};
+        const keyParts: string[] = [];
+        for (const f of groupBy) {
+          const v = enriched[f] ?? null;
+          keyObj[f] = v;
+          keyParts.push(String(v));
+        }
+        const kStr = keyParts.join("\x1f");
+        let b = buckets.get(kStr);
+        const seq = typeof rec["seq"] === "number" ? rec["seq"] : null;
+        if (!b) {
+          b = {
+            key: keyObj,
+            count: 0,
+            first_seq: seq,
+            last_seq: seq,
+            sample_args: rec["args"] !== undefined ? truncateText(JSON.stringify(rec["args"]), 120) : undefined,
+            sample_value: rec["value"] !== undefined ? truncateText(typeof rec["value"] === "string" ? rec["value"] : JSON.stringify(rec["value"]), 120) : undefined,
+            execution_context_url: String(enriched["execution_context_url"] || ""),
+            frame_url: String(enriched["frame_url"] || ""),
+            realm_kind: String(enriched["realm_kind"] || "window"),
+            pids: new Set<number>(),
+          };
+          buckets.set(kStr, b);
+        }
+        b.count += 1;
+        if (seq !== null) {
+          if (b.first_seq === null || seq < b.first_seq) b.first_seq = seq;
+          if (b.last_seq === null || seq > b.last_seq) b.last_seq = seq;
+        }
+        if (typeof rec["pid"] === "number") b.pids.add(rec["pid"]);
+      });
+    }
+
+    const sorted = [...buckets.values()]
+      .sort((a, b) => b.count - a.count)
+      .slice(0, limit)
+      .map((b) => {
+        const row: Rec = {
+          key: b.key,
+          count: b.count,
+          first_seq: b.first_seq,
+          last_seq: b.last_seq,
+          execution_context_url: b.execution_context_url,
+          frame_url: b.frame_url,
+          realm_kind: b.realm_kind,
+          pids: [...b.pids].sort((x, y) => x - y),
+        };
+        if (b.sample_args !== undefined) row["sample_args"] = b.sample_args;
+        if (b.sample_value !== undefined) row["sample_value"] = b.sample_value;
+        return row;
+      });
+
+    return makeResult({
+      session_id: s.session_id,
+      log,
+      mode: "aggregate",
+      group_by: groupBy,
+      total_matched: totalMatched,
+      unique_groups: buckets.size,
+      truncated: buckets.size > sorted.length,
+      groups: projectItems(sorted, fields, maxBytesPerField),
+    }, { traceRoot: s.trace_root, toolName: "get_records_aggregate" });
+  }
+
+  // ---- P2-4: cookie / storage timeline mode ----
+  if (mode === "timeline") {
+    const limit = clampLimit(args["limit"] ?? 100);
+    const events: Rec[] = [];
+
+    if (log === "cookie") {
+      // 1) cookie/*.jsonl
+      for (const p of paths) {
+        streamLines(p, (line) => {
+          const rec = jsonlDec.parseLine(line);
+          if (!rec || rec["type"] === "trace_init") return;
+          const enriched = enrichRecordWithRealm(rec, ctxReg);
+          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+          if (where && !matchWhere(enriched, where)) return;
+          const member = String(rec["member"] || "");
+          const rtype = String(rec["type"] || "");
+          let op = rtype;
+          if (member === "SetCookieFromHttp" || rec["fromHttp"]) op = "http_set";
+          else if (member === "SetCookieFromString") op = "js_set";
+          else if (rtype === "cookieWrites" || member === "SetCanonicalCookie") op = "jar_write";
+          else if (rtype.toLowerCase().includes("read") || member.toLowerCase().includes("get")) op = "read";
+          const attrs = (rec["attributes"] || {}) as Rec;
+          events.push({
+            ts: rec["ts"] ?? 0,
+            seq: rec["seq"],
+            op,
+            source: rec["source"] ?? (rec["fromHttp"] ? "http" : "js"),
+            name: rec["name"] ?? "",
+            value_preview: truncateText(String(rec["value"] ?? ""), 64),
+            host: attrs["host"] ?? rec["baseDomain"] ?? "",
+            path: attrs["path"] ?? "/",
+            http_only: attrs["httpOnly"] ?? null,
+            secure: attrs["secure"] ?? null,
+            same_site: attrs["sameSite"] ?? null,
+            url: rec["url"] ?? "",
+            pid: rec["pid"],
+            origin_call_id: rec["origin_call_id"] ?? 0,
+          });
+        });
+      }
+      // 2) Correlate with http_packet Set-Cookie & Cookie headers
+      if (hp.hasHttpPacket(s.trace_root)) {
+        const idxRows = hp.readIndex(s.trace_root);
+        for (const ir of idxRows) {
+          const reqUrl = String(ir["url"] || "");
+          if (urlFilter && !reqUrl.includes(urlFilter)) continue;
+          const pkt = hp.readPacket(s.trace_root, String(ir["file"] || ""));
+          if (!pkt) continue;
+          const reqKey = String(ir["requestId"] || "");
+          const tsStart = typeof ir["startMs"] === "number" ? ir["startMs"] : 0;
+          const tsEnd = typeof ir["endMs"] === "number" ? ir["endMs"] : tsStart;
+
+          const collectHeaders = (hdrs: unknown): Array<[string, string]> => {
+            const out: Array<[string, string]> = [];
+            if (Array.isArray(hdrs)) {
+              for (const h of hdrs) {
+                if (h && typeof h === "object") {
+                  out.push([String((h as Rec)["name"] || ""), String((h as Rec)["value"] || "")]);
+                }
+              }
+            } else if (hdrs && typeof hdrs === "object") {
+              for (const [k, v] of Object.entries(hdrs as Rec)) {
+                if (Array.isArray(v)) {
+                  for (const item of v) out.push([k, String(item)]);
+                } else if (v !== undefined && v !== null) {
+                  out.push([k, String(v)]);
+                }
+              }
+            }
+            return out;
+          };
+
+          for (const [hk, hv] of collectHeaders(pkt["requestHeaders"])) {
+            if (hk.toLowerCase() === "cookie" && hv) {
+              const names = hv.split(";").map((s2) => s2.trim().split("=")[0]).filter(Boolean);
+              const ev: Rec = {
+                ts: tsStart,
+                op: "http_send",
+                source: "http_request",
+                request_key: reqKey,
+                method: ir["method"],
+                status: ir["status"],
+                cookie_names: names,
+                value_preview: truncateText(hv, 80),
+                url: reqUrl,
+                origin_pid: ir["originPid"] ?? 0,
+                origin_call_id: ir["originCallId"] ?? 0,
+              };
+              if (!textFilter || JSON.stringify(ev).includes(textFilter)) {
+                if (!where || matchWhere(ev, where)) events.push(ev);
+              }
+            }
+          }
+          for (const [hk, hv] of collectHeaders(pkt["responseHeaders"])) {
+            if (hk.toLowerCase() === "set-cookie" && hv) {
+              const firstPart = hv.split(";")[0] || "";
+              const eqIdx = firstPart.indexOf("=");
+              const cname = eqIdx >= 0 ? firstPart.slice(0, eqIdx).trim() : firstPart.trim();
+              const cval = eqIdx >= 0 ? firstPart.slice(eqIdx + 1).trim() : "";
+              const ev: Rec = {
+                ts: tsEnd,
+                op: "http_set_cookie_header",
+                source: "http_response",
+                request_key: reqKey,
+                method: ir["method"],
+                status: ir["status"],
+                name: cname,
+                value_preview: truncateText(cval, 64),
+                raw_preview: truncateText(hv, 120),
+                url: reqUrl,
+                origin_pid: ir["originPid"] ?? 0,
+                origin_call_id: ir["originCallId"] ?? 0,
+              };
+              if (!textFilter || JSON.stringify(ev).includes(textFilter)) {
+                if (!where || matchWhere(ev, where)) events.push(ev);
+              }
+            }
+          }
+        }
+      }
+    } else if (log === "storage") {
+      for (const p of paths) {
+        streamLines(p, (line) => {
+          const rec = jsonlDec.parseLine(line);
+          if (!rec || rec["type"] === "trace_init") return;
+          const enriched = enrichRecordWithRealm(rec, ctxReg);
+          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+          if (where && !matchWhere(enriched, where)) return;
+          events.push({
+            ts: rec["ts"] ?? 0,
+            seq: rec["seq"],
+            storage_type: rec["storageType"] ?? "",
+            op: rec["op"] ?? rec["type"],
+            key: rec["key"] ?? "",
+            old_value: truncateText(String(rec["oldValue"] ?? ""), 64),
+            new_value: truncateText(String(rec["newValue"] ?? rec["value"] ?? ""), 64),
+            changed: rec["changed"] ?? null,
+            origin: rec["origin"] ?? "",
+            url: rec["url"] ?? "",
+            pid: rec["pid"],
+            origin_call_id: rec["origin_call_id"] ?? 0,
+            realm_kind: enriched["realm_kind"],
+          });
+        });
+      }
+    } else {
+      for (const p of paths) {
+        streamLines(p, (line) => {
+          const rec = jsonlDec.parseLine(line);
+          if (!rec || rec["type"] === "trace_init") return;
+          const enriched = enrichRecordWithRealm(rec, ctxReg);
+          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+          if (where && !matchWhere(enriched, where)) return;
+          events.push(compactRecord(enriched, relPath(p, s.trace_root), null));
+          if (events.length >= limit * 2) return false;
+        });
+      }
+    }
+
+    events.sort((a, b) => ((a["ts"] as number) || 0) - ((b["ts"] as number) || 0));
+    const page = projectItems(events.slice(0, limit), fields, maxBytesPerField);
+    return makeResult({
+      session_id: s.session_id,
+      log,
+      mode: "timeline",
+      total: events.length,
+      truncated: events.length > page.length,
+      events: page,
+    }, { traceRoot: s.trace_root, toolName: `get_records_timeline_${log}` });
+  }
+
+  // ---- Standard paginated compact / raw mode ----
+  const limit = clampLimit(args["limit"]);
   const startOffsets = (cur["offsets"] || {}) as Rec;
   const matched: Rec[] = [];
   let totalSeen = 0;
   const scanBudget = 200000; // 单次扫描行预算（防大文件全扫卡顿）
-  // 游标推进规则：只推进到"已返回页面最后一条记录的行末"；溢出条不推进
   const committed: Rec = { ...startOffsets };
   const nextOffsets: Rec = { ...startOffsets };
   let truncatedByBudget = false;
@@ -234,10 +538,12 @@ tool(
       const lineEnd = off + byteLength(line) + 1;
       nextOffsets[p] = lineEnd;
       if (rec === null) continue;
-      if (!matchRecord(rec, filters, typeFilter, textFilter, urlFilter, sinceSeq)) continue;
+      const enriched = enrichRecordWithRealm(rec, ctxReg);
+      if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) continue;
+      if (where && !matchWhere(enriched, where)) continue;
       const item = mode === "raw"
-        ? rec
-        : compactRecord(rec, relPath(p, s.trace_root), off);
+        ? enriched
+        : compactRecord(enriched, relPath(p, s.trace_root), off);
       matched.push(item);
       if (matched.length <= limit) {
         committed[p] = lineEnd; // 页内记录：安全推进
@@ -248,13 +554,12 @@ tool(
     }
   }
   if (truncatedByBudget && matched.length <= limit) {
-    // 预算中断：只推进到已返回页
     for (const k of Object.keys(nextOffsets)) delete nextOffsets[k];
     Object.assign(nextOffsets, committed);
   }
 
   const hasMore = matched.length > limit;
-  const page = matched.slice(0, limit);
+  const page = projectItems(matched.slice(0, limit), fields, maxBytesPerField);
   let cursorOut: string | null = null;
   if (hasMore || truncatedByBudget) {
     cursorOut = encodeCursor({
@@ -269,7 +574,7 @@ tool(
     next_cursor: cursorOut,
     total_matching_est: matched.length,
     truncated: !!(hasMore || truncatedByBudget),
-  });
+  }, { traceRoot: s.trace_root, toolName: "get_records" });
 });
 
 function relPath(p: string, root: string): string {
@@ -319,14 +624,16 @@ function matchRecord(
     const seq = rec["seq"];
     if (seq === undefined || seq === null || seq < (sinceSeq as number)) return false;
   }
-  for (const k of ["interface", "member", "pid", "origin_call_id"]) {
+  for (const k of ["interface", "member", "pid", "origin_call_id", "context_id", "realm_kind"]) {
     if (filters[k] !== undefined && filters[k] !== null && rec[k] !== filters[k]) {
       return false;
     }
   }
   if (urlFilter) {
     const hay = rec["url"];
-    if (typeof hay !== "string" || !hay.includes(urlFilter)) {
+    const ctxUrl = rec["execution_context_url"];
+    if ((typeof hay !== "string" || !hay.includes(urlFilter)) &&
+        (typeof ctxUrl !== "string" || !ctxUrl.includes(urlFilter))) {
       const stack = rec["stack"];
       const ok = Array.isArray(stack) && stack.length > 0 &&
         stack.some((fr) =>
@@ -343,8 +650,10 @@ function matchRecord(
 
 tool(
   "get_script_source",
-  "Read a captured script source (script_<sha256>_<len>.js or " +
-  "eval_<sha256>_<len>.js under jscall/), with line pagination.",
+  "Read a captured script or eval source (script_<sha256>_<len>.js or " +
+  "eval_<sha256>_<len>.js under jscall/). Supports line_range, byte_range " +
+  "[start, end] (essential for 600KB+ single-line minified scripts), " +
+  "around_col {line, col, radius}, and trim_leading_whitespace. Use list_scripts first to discover sha256.",
   {
     type: "object",
     properties: {
@@ -355,6 +664,19 @@ tool(
       line_range: {
         type: "array", items: { type: "integer" },
         description: "[start, end] 1-based inclusive",
+      },
+      byte_range: {
+        type: "array", items: { type: "integer" },
+        description: "[start, end] 0-based byte slice (clamped to max_bytes) for single-line/minified scripts",
+      },
+      around_col: {
+        type: "object",
+        properties: {
+          line: { type: "integer", description: "1-based line number" },
+          col: { type: "integer", description: "1-based column number" },
+          radius: { type: "integer", default: 240, description: "chars before & after col" },
+        },
+        description: "extract snippet centered at line:col in one call",
       },
       max_bytes: { type: "integer", default: 65536 },
       trim_leading_whitespace: { type: "boolean", default: false },
@@ -379,7 +701,6 @@ tool(
     target = files.find((f) => path.basename(f).includes(args["sha256"])) || null;
   }
   if (args["url_contains"]) {
-    // dict url 启发式（多 script 候选按内容签名消歧；URL 直接在内容/文件名找）
     for (const f of files) {
       let head = "";
       try {
@@ -402,16 +723,17 @@ tool(
       }
     }
     if (target === null) {
-      // dict 命中但内容不匹配 → 单 script 候选才兜底
       const dicts = globSync(path.join(jscallDir, "*.dict.jsonl")).sort();
-      let hit = false;
       for (const dp of dicts) {
         for (const fi of new FuncDict(dp).all()) {
-          if (fi.url.includes(args["url_contains"])) { hit = true; break; }
+          if (fi.url.includes(args["url_contains"])) {
+            const cand = findScriptFile(jscallDir, fi);
+            if (cand) { target = cand; break; }
+          }
         }
-        if (hit) break;
+        if (target) break;
       }
-      if (hit && files.length === 1) target = files[0];
+      if (target === null && files.length === 1) target = files[0];
     }
   } else if (args["func_id"]) {
     const dicts = globSync(path.join(jscallDir, "*.dict.jsonl")).sort();
@@ -426,24 +748,71 @@ tool(
   }
   if (target === null && files.length === 1) target = files[0];
   if (target === null) {
-    throw new ToolError(`cannot resolve script (${files.length} candidates); pass sha256`);
+    throw new ToolError(`cannot resolve script (${files.length} candidates); call list_scripts first and pass sha256`);
   }
 
   const maxBytes = Math.min(
     args["max_bytes"] !== undefined ? args["max_bytes"] : 65536, 65536);
   const fullBuf = fs.readFileSync(target);
-  let sliceBuf = fullBuf;
-  let leadingTrimmedBytes = 0;
-  if (args["trim_leading_whitespace"]) {
-    let idx = 0;
-    while (idx < fullBuf.length) {
-      const b = fullBuf[idx];
-      if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) idx++;
-      else break;
-    }
-    leadingTrimmedBytes = idx;
-    sliceBuf = fullBuf.subarray(idx);
+  let paddingBytes = 0;
+  while (paddingBytes < fullBuf.length) {
+    const b = fullBuf[paddingBytes];
+    if (b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d) paddingBytes++;
+    else break;
   }
+  const sha = path.basename(target).replace(/^(script|eval)_/, "").split("_")[0];
+
+  // 1) around_col: { line, col, radius } — single-call line:col snippet extraction
+  const around = args["around_col"] as { line?: number; col?: number; radius?: number } | undefined;
+  if (around && typeof around === "object" && around.line !== undefined && around.col !== undefined) {
+    const fullText = fullBuf.toString("utf8");
+    const allLines = fullText.split("\n");
+    const ln = Math.min(Math.max(1, Number(around.line) || 1), allLines.length);
+    const lineStr = allLines[ln - 1] || "";
+    const col0 = Math.max(0, (Number(around.col) || 1) - 1);
+    const radius = Math.min(Math.max(Number(around.radius) || 240, 20), Math.floor(maxBytes / 2));
+    const startCol = Math.max(0, col0 - radius);
+    const endCol = Math.min(lineStr.length, col0 + radius);
+    return makeResult({
+      file: target,
+      sha256: sha,
+      bytes: fullBuf.length,
+      padding_bytes: paddingBytes,
+      effective_bytes: fullBuf.length - paddingBytes,
+      total_lines: allLines.length,
+      line: ln,
+      line_length: lineStr.length,
+      col: col0 + 1,
+      col_range: [startCol + 1, endCol],
+      snippet: lineStr.slice(startCol, endCol),
+      marker_offset_in_snippet: col0 - startCol,
+    }, { traceRoot: s.trace_root, toolName: "get_script_source" });
+  }
+
+  // 2) byte_range: [start, end] — direct 0-based byte slice for minified single-line scripts
+  const byteRng = args["byte_range"];
+  if (Array.isArray(byteRng) && byteRng.length >= 2) {
+    const baseBuf = args["trim_leading_whitespace"] ? fullBuf.subarray(paddingBytes) : fullBuf;
+    const start = Math.max(0, parseInt(String(byteRng[0]), 10) || 0);
+    const reqEnd = Math.max(start, parseInt(String(byteRng[1]), 10) || (start + maxBytes));
+    const clampedEnd = Math.min(baseBuf.length, start + Math.min(reqEnd - start, maxBytes));
+    const text = baseBuf.subarray(start, clampedEnd).toString("utf8");
+    return makeResult({
+      file: target,
+      sha256: sha,
+      bytes: fullBuf.length,
+      padding_bytes: paddingBytes,
+      effective_bytes: fullBuf.length - paddingBytes,
+      leading_whitespace_trimmed_bytes: args["trim_leading_whitespace"] ? paddingBytes : 0,
+      byte_range: [start, clampedEnd],
+      truncated: clampedEnd < Math.min(reqEnd, baseBuf.length),
+      text,
+    }, { traceRoot: s.trace_root, toolName: "get_script_source" });
+  }
+
+  // 3) Standard line_range mode
+  const leadingTrimmedBytes = args["trim_leading_whitespace"] ? paddingBytes : 0;
+  const sliceBuf = args["trim_leading_whitespace"] ? fullBuf.subarray(paddingBytes) : fullBuf;
   const raw = sliceBuf.subarray(0, maxBytes).toString("utf8");
   const truncated = sliceBuf.length > maxBytes;
   let lines = raw.split("\n");
@@ -460,14 +829,16 @@ tool(
   }
   return makeResult({
     file: target,
-    sha256: path.basename(target).replace(/^(script|eval)_/, "").split("_")[0],
+    sha256: sha,
     bytes: fullBuf.length,
+    padding_bytes: paddingBytes,
+    effective_bytes: fullBuf.length - paddingBytes,
     leading_whitespace_trimmed_bytes: leadingTrimmedBytes,
     total_lines: totalLines,
     line_range: rngDesc,
     truncated,
     lines: lines.map((ln, i) => ({ n: rngDesc![0] + i, text: ln })),
-  });
+  }, { traceRoot: s.trace_root, toolName: "get_script_source" });
 });
 
 tool(
@@ -491,7 +862,12 @@ tool(
       min_duration_us: { type: "integer", default: 0 },
       focus: {
         type: "string",
-        description: "func name/url/kind substring; keep hit subtrees + paths to them",
+        description: "func name/url/kind substring; keep hit subtrees + paths to them (echoes filtered_roots/total_roots)",
+      },
+      roots_only: {
+        type: "boolean",
+        default: false,
+        description: "return only root-call timeline (call_id/ts_ms/duration_us/func/effects/flows) instead of full tree",
       },
       include: {
         type: "object",
@@ -523,6 +899,21 @@ tool(
     throw new ToolError(
       `pid ${pid} has no jscall forest; known: ${[...fsSet.forests.keys()]}`);
   }
+  if (args["roots_only"]) {
+    const res = ct.listRootCalls(fsSet, {
+      pid,
+      min_duration_us: Math.max(intOr(args["min_duration_us"], 0), 0),
+      focus: args["focus"] || null,
+      limit: Math.min(Math.max(intOr(args["max_nodes"], 200), 1), 500),
+      include_scheduled_by: false,
+    });
+    return makeResult({
+      session_id: s.session_id,
+      trace_root: s.trace_root,
+      roots_only: true,
+      ...res,
+    }, { traceRoot: s.trace_root, toolName: "get_call_tree_roots" });
+  }
   const inc = args["include"] || {};
   const budget = ct.defaultBudget();
   budget.max_depth = Math.min(Math.max(intOr(args["max_depth"], 6), 1), 64);
@@ -539,7 +930,7 @@ tool(
       session_id: s.session_id,
       trace_root: s.trace_root,
       ...ct.renderJson(fsSet, pid, budget) as Rec,
-    });
+    }, { traceRoot: s.trace_root, toolName: "get_call_tree" });
   }
   const text = ct.renderText(fsSet, pid, budget);
   return makeResult({
@@ -550,8 +941,8 @@ tool(
     omitted: { nodes: budget.omitted_nodes, children_folded: budget.folded_children },
     hint: (
       "folded: get_call_detail(pid, call_id) to expand one call; " +
-      "get_call_tree(focus=…, root_call_id=…, max_depth/max_nodes) to widen"),
-  });
+      "get_call_tree(focus=…, root_call_id=…, roots_only=true, max_depth/max_nodes) to widen"),
+  }, { traceRoot: s.trace_root, toolName: "get_call_tree" });
 });
 
 function intOr(v: unknown, dflt: number): number {

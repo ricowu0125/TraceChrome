@@ -16,9 +16,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 | 路径 | 作用 |
 |---|---|
-| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（提供 21 个工具：启动/停止浏览器、CDP 导航、`eval_js`、调用树/DOM/熵/网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
-| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 21 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、21 份标准 DOM/BOM 语义卡、通用客户端运行时架构速查表与证据门禁） |
-| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 21 个工具完整使用手册 |
+| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.3.0`，提供 **29 个工具**：启动/停止浏览器、CDP 导航、`eval_js`、调用树/根调度溯源、按 Realm 聚合宿主 API 调用面、脚本清单与字节切片、异常去重、跨会话 diff、postMessage 关联、网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
+| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 29 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、21 份标准 DOM/BOM 语义卡、通用客户端运行时架构速查表与证据门禁） |
+| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 29 个工具完整使用手册 |
 
 ---
 
@@ -406,6 +406,23 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 ## 五、版本更新记录（Changelog）
 
+### `v0.3.0`（2026-12-01，`trace-mcp-ts` MCP 服务全面增强，21 → 29 工具）
+- **新增 8 个高阶聚合与诊断工具**：
+  - `get_api_footprint`：服务端按 Realm（`window`/`iframe`/`worker`/`about_blank`）流式聚合宿主 API 调用面（<50KB 覆盖整 125MB `run.jsonl`）。
+  - `list_scripts`：一次性枚举 `script`/`eval`/`worker`/`wasm`/`html` 资产，回显 `padding_bytes`/`effective_bytes`/`max_line_len`/`func_id_range` 与 eval 触发 `call_id`。
+  - `get_roots` & `get_root_causes`：输出 root 调用时间线及推断的调度来源 `scheduled_by`（`timeout`/`interval`/`event`/`microtask`/`raf`/`script`）。
+  - `get_exceptions`：按签名去重的 `exception_throw` 异常清单（含 `caught`/`uncaught`、首次/末次时间戳与频次）。
+  - `diff_sessions`：按归一化 URL 快速比对两次会话的脚本/HTML 版本变更（`changed`/`added`/`removed`）。
+  - `get_messages`：跨 Realm 的 `postMessage` 收发配对时间线（`from_context`、`to_context`、`target_origin`、`delivery_latency_ms`）。
+  - `snapshot_scripts`：一键导出当前会话脚本/解压 HTML/去空白 eval/Wasm 资产与 `manifest.json`。
+- **现有工具体验与体积控制升级**：
+  - `get_summary` 补齐 `http_packet` 汇总与 `realms` 清单；
+  - `get_records` 新增 `mode: "aggregate"`（服务端 `group_by`）、`mode: "timeline"`（Cookie/Storage 时间线）、Realm 字段注入（`execution_context_url`/`frame_url`/`realm_kind`）与通用 `fields`/`where`/`max_bytes_per_field`；
+  - `get_script_source` 新增 `byte_range: [start, end]` 与 `around_col: {line, col, radius}`，解决超长单行压缩脚本读取；
+  - `get_http_flows` 精简默认 `compact` 体积（61 条流从 90.8KB 降至 25.8KB）并支持 `fields`/`where`；`get_request_detail` 新增单选 `body: "text"|"base64"|"none"|"save"` 消除 3 倍冗余；
+  - `wait_for` 修复 URLLoader 直读流计数，拆分 `total_flow_count`/`new_flow_count` 并回显 `satisfied_conditions`；
+  - 超限输出自动落盘至 `<trace_root>/_mcp_overflow/` 并回显字段体积归因及 `jq`/`scripts/trace_query.py` 命令。
+
 ### `v0.2.0`（2026-12-01，基于 Chromium `149.0.7796.0` arm64）
 - **发行包**：`TraceChromium-v0.2.0-149.0.7796.0-arm64-mac.zip`
 - **核心更新**：
@@ -439,9 +456,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Ch
 
 | Path | Description |
 |---|---|
-| `trace-mcp-ts/` | Core MCP server with dual Streamable HTTP & stdio transports (21 tools covering browser lifecycle, minimal CDP navigation, `eval_js`, causal call trees, DOM/BOM, entropy, HTTP/WebSocket, and Wasm trace inspection; HTTP daemon entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 21-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` host observer, 21 standard DOM/BOM spec cards, a de-biased client-runtime architecture cheatsheet, and strict evidence gates) |
-| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 21-tool MCP manual |
+| `trace-mcp-ts/` | Core MCP server (`v0.3.0`) with dual Streamable HTTP & stdio transports (**29 tools** covering browser lifecycle, minimal CDP navigation, `eval_js`, causal call trees, root scheduling causes, per-realm host API footprints, script listing & byte slicing, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
+| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 29-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` host observer, 21 standard DOM/BOM spec cards, a de-biased client-runtime architecture cheatsheet, and strict evidence gates) |
+| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 29-tool MCP manual |
 
 ---
 
@@ -697,6 +714,23 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ---
 
 ## 5. Changelog
+
+### `v0.3.0` (2026-12-01, `trace-mcp-ts` 21 → 29 Tools)
+- **8 New Aggregation & Diagnostics Tools**:
+  - `get_api_footprint`: Per-realm (`window`/`iframe`/`worker`/`about_blank`) server-side DOM/BOM API footprint (<50KB per realm on 125MB `run.jsonl`).
+  - `list_scripts`: Enumerate `script`/`eval`/`worker`/`wasm`/`html` assets with `padding_bytes`, `effective_bytes`, `max_line_len`, `func_id_range`, and eval trigger `call_id`.
+  - `get_roots` & `get_root_causes`: Chronological root-call timelines with inferred `scheduled_by` (`timeout`/`interval`/`event`/`microtask`/`raf`/`script`).
+  - `get_exceptions`: Signature-deduplicated `exception_throw` query (`caught`/`uncaught`, counts, timestamps).
+  - `diff_sessions`: Compact normalized-URL version diff across two sessions (`changed`/`added`/`removed`).
+  - `get_messages`: Cross-realm `postMessage` send/receive correlation timeline.
+  - `snapshot_scripts`: One-call export of session scripts, decompressed HTML, padding-trimmed evals, and Wasm modules with `manifest.json`.
+- **Upgrades to Existing Tools**:
+  - `get_summary` now includes `http_packet` summary & detected `realms`;
+  - `get_records` adds `mode: "aggregate"`, `mode: "timeline"` (cookie/storage lifecycle), realm enrichment (`execution_context_url`/`frame_url`/`realm_kind`), and generic `fields`/`where`/`max_bytes_per_field`;
+  - `get_script_source` adds `byte_range: [start, end]` and `around_col: {line, col, radius}` for minified single-line scripts;
+  - `get_http_flows` compact output reduced 3.5× (61 flows: 90.8KB → 25.8KB) with `fields`/`where`; `get_request_detail` introduces single-representation `body: "text"|"base64"|"none"|"save"` eliminating 3× body duplication;
+  - `wait_for` fixes URLLoader direct-read flow counting, splits `total_flow_count`/`new_flow_count`, and echoes `satisfied_conditions`;
+  - Overflow responses auto-save to `<trace_root>/_mcp_overflow/` with field-level byte attribution and ready-to-run `jq` / `scripts/trace_query.py` commands.
 
 ### `v0.2.0` (2026-12-01, Chromium `149.0.7796.0` arm64)
 - **Release Archive**: `TraceChromium-v0.2.0-149.0.7796.0-arm64-mac.zip`

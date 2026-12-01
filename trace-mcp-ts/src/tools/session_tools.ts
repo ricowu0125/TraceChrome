@@ -3,6 +3,7 @@
 import * as fs from "fs";
 import * as path from "path";
 import * as chromeMod from "../chrome";
+import * as hp from "../decoders/httpacket";
 import {
   STATE_ARCHIVED, STATE_CRASHED, STATE_RUNNING,
 } from "../session";
@@ -144,8 +145,10 @@ tool(
 
 tool(
   "wait_for",
-  "Polling primitive (200ms tick): wait until a condition holds — records of " +
-  "a type >= N, network idle for N ms, or chrome exit. Avoids blind sleeps.",
+  "Polling primitive (200ms tick): wait until condition(s) hold — records of " +
+  "a type >= 1, total_flow_count / new_flow_count (reads URLLoader http_packet " +
+  "index directly when present, CDP fallback otherwise), trace_idle_ms, or chrome_exit. " +
+  "Echoes satisfied_conditions and initial/total/new flow counts clearly.",
   {
     type: "object",
     properties: {
@@ -155,10 +158,18 @@ tool(
         properties: {
           chrome_exit: { type: "boolean" },
           new_records_of_type: { type: "string" },
-          min_flow_count: { type: "integer" },
-          trace_idle_ms: { type: "integer" },
-          call_count_ge: { type: "integer" },
+          total_flow_count: { type: "integer", description: "wait until total HTTP flows in session >= N" },
+          new_flow_count: { type: "integer", description: "wait until newly captured HTTP flows since wait_for start >= N" },
+          min_flow_count: { type: "integer", description: "alias for total_flow_count (kept for compatibility)" },
+          trace_idle_ms: { type: "integer", description: "wait until all trace files stop growing for >= N ms" },
+          call_count_ge: { type: "integer", description: "wait until new JS calls since wait_for start >= N" },
         },
+      },
+      match_mode: {
+        type: "string",
+        enum: ["any", "all"],
+        default: "any",
+        description: "'any' (default) returns when any condition is met; 'all' waits until every specified condition is satisfied",
       },
       timeout_ms: { type: "integer", default: 15000 },
     },
@@ -166,15 +177,34 @@ tool(
 )(async function waitFor(this: void, args: Args, mgr?: any): Promise<Rec> {
   const s = sessionOf(args, mgr || getMgr());
   const cond = args["condition"] || {};
+  const matchMode: "any" | "all" = args["match_mode"] === "all" ? "all" : "any";
   const timeoutMs = args["timeout_ms"] !== undefined ? args["timeout_ms"] : 15000;
   const t0 = Date.now();
   const deadline = t0 + timeoutMs;
 
   const typeTarget = cond["new_records_of_type"];
   const callTarget = cond["call_count_ge"];
-  const flowTarget = cond["min_flow_count"];
+  const totalFlowTarget = cond["total_flow_count"] !== undefined
+    ? cond["total_flow_count"]
+    : cond["min_flow_count"];
+  const newFlowTarget = cond["new_flow_count"];
   const wantExit = cond["chrome_exit"];
   const idleMs = cond["trace_idle_ms"];
+
+  const readFlowCount = (): { count: number | null; source: "urlloader" | "cdp" | "none" } => {
+    if (hp.hasHttpPacket(s.trace_root)) {
+      return { count: hp.readIndex(s.trace_root).length, source: "urlloader" };
+    }
+    try {
+      const cli = cdpFor(s);
+      return { count: cli.flowsSnapshot().length, source: "cdp" };
+    } catch {
+      return { count: null, source: "none" };
+    }
+  };
+
+  const initFlow = readFlowCount();
+  const initialFlowCount = initFlow.count ?? 0;
 
   // 持久增量游标：条件均为"从此刻起新增"语义；Tailer 常驻，readLines 只吐增量
   const tailers = new Map<string, Tailer>();
@@ -213,6 +243,7 @@ tool(
         return;
       }
       for (const fn of names) {
+        if (fn === "profile") continue;
         const p = path.join(dir, fn);
         let st: fs.Stats;
         try {
@@ -240,28 +271,56 @@ tool(
 
   let snapshot: Rec = {};
   let met = false;
-  let flowCountSet = false;
+  let satisfiedConditions: string[] = [];
+  let curTotalFlows: number | null = initFlow.count;
+  let curNewFlows: number | null = initFlow.count !== null ? 0 : null;
+  let flowSource: string = initFlow.source;
+
+  const specifiedCount = [
+    typeTarget !== undefined,
+    callTarget !== undefined,
+    totalFlowTarget !== undefined,
+    newFlowTarget !== undefined,
+    idleMs !== undefined,
+    !!wantExit,
+  ].filter(Boolean).length;
+
   while (true) {
     snapshot = scan() as Rec;
     const newCounts = snapshot["new_counts"] as Rec;
-    if (typeTarget !== undefined && ((newCounts[typeTarget] as number) || 0) >= 1) met = true;
-    if (callTarget !== undefined && (snapshot["new_calls"] as number) >= callTarget) met = true;
-    if (flowTarget !== undefined) {
-      try {
-        const cli = cdpFor(s);
-        const flowCount = cli.flowsSnapshot().length;
-        snapshot["flow_count"] = flowCount;
-        flowCountSet = true;
-        if (flowCount >= flowTarget) met = true;
-      } catch {
-        snapshot["flow_count"] = null;
-        flowCountSet = true;
+    const sat: string[] = [];
+
+    if (typeTarget !== undefined && ((newCounts[typeTarget] as number) || 0) >= 1) {
+      sat.push(`new_records_of_type:${typeTarget}`);
+    }
+    if (callTarget !== undefined && (snapshot["new_calls"] as number) >= callTarget) {
+      sat.push(`call_count_ge:${callTarget}`);
+    }
+    if (totalFlowTarget !== undefined || newFlowTarget !== undefined || hp.hasHttpPacket(s.trace_root)) {
+      const fl = readFlowCount();
+      curTotalFlows = fl.count;
+      flowSource = fl.source;
+      curNewFlows = fl.count !== null ? Math.max(0, fl.count - initialFlowCount) : null;
+      if (totalFlowTarget !== undefined && curTotalFlows !== null && curTotalFlows >= totalFlowTarget) {
+        sat.push(cond["total_flow_count"] !== undefined
+          ? `total_flow_count:${curTotalFlows}>=${totalFlowTarget}`
+          : `min_flow_count:${curTotalFlows}>=${totalFlowTarget}`);
+      }
+      if (newFlowTarget !== undefined && curNewFlows !== null && curNewFlows >= newFlowTarget) {
+        sat.push(`new_flow_count:${curNewFlows}>=${newFlowTarget}`);
       }
     }
-    if (idleMs !== undefined && (snapshot["idle_ms"] as number) >= idleMs) met = true;
+    if (idleMs !== undefined && (snapshot["idle_ms"] as number) >= idleMs) {
+      sat.push(`trace_idle_ms:${snapshot["idle_ms"]}>=${idleMs}`);
+    }
     if (wantExit && !(s.chrome_pgid && chromeMod.groupAlive(s.chrome_pgid))) {
       snapshot["chrome_exit"] = true;
-      met = true;
+      sat.push("chrome_exit");
+    }
+
+    satisfiedConditions = sat;
+    if (specifiedCount > 0) {
+      met = matchMode === "all" ? sat.length >= specifiedCount : sat.length > 0;
     }
     if (met || Date.now() >= deadline) break;
     await new Promise((r) => setTimeout(r, 200));
@@ -269,7 +328,6 @@ tool(
 
   if (wantExit && !(s.chrome_pgid && chromeMod.groupAlive(s.chrome_pgid)) &&
       s.state === STATE_RUNNING) {
-    // chrome 退出但未 stop：标 crashed（快照语义，不在此做清理）
     getMgr().setState(s, STATE_CRASHED);
   }
 
@@ -279,11 +337,17 @@ tool(
     new_calls: snapshot["new_calls"] || 0,
     idle_ms: snapshot["idle_ms"] || 0,
     chrome_exit: snapshot["chrome_exit"] !== undefined ? snapshot["chrome_exit"] : null,
-    flow_count: flowCountSet ? snapshot["flow_count"] : null,
+    initial_flow_count: initialFlowCount,
+    total_flow_count: curTotalFlows,
+    new_flow_count: curNewFlows,
+    flow_count: curTotalFlows,
+    flow_source: flowSource,
   };
   return makeResult({
     session_id: s.session_id,
     met,
+    match_mode: matchMode,
+    satisfied_conditions: satisfiedConditions,
     elapsed_ms: elapsedMs,
     snapshot: snapOut,
     timeout_ms: timeoutMs,

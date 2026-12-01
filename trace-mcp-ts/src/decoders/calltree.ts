@@ -13,6 +13,7 @@ import { FuncDict, FuncInfo, findScriptFile, funcInfoToDict } from "./dict";
 import {
   Slot, loadFile, pairSlots, pairSlotsLifo, detectPairingMode,
 } from "./jsct";
+import { loadSchedulerIndex, inferScheduledBy } from "./context";
 import { Tailer, collectLogFiles, pidFromFilename, globSync } from "../tailer";
 
 export const EFFECT_LOGS = ["domtrace", "cookie", "storage", "event", "wasm"] as const;
@@ -689,6 +690,7 @@ export interface RenderBudget {
   min_duration_us: number;
   focus: string | null;
   root_call_id: number | null;
+  roots_only?: boolean;
   include_exceptions: boolean;
   include_dom: boolean; // effects 挂载渲染（构建始终全挂，渲染裁剪）
   include_http: boolean; // 网络流标记渲染（MCP-3 flows）
@@ -780,6 +782,10 @@ export function renderText(
       if (roots.length === 0 && pf.nodes.has(b.root_call_id)) {
         roots = [b.root_call_id]; // 非根节点：提升为独立渲染根
       }
+    }
+    if (b.focus !== null) {
+      const matchedRoots = roots.filter((c) => subtreeKeep(pf.nodes.get(c)!, pf, b));
+      out.push(`# focus="${b.focus}": filtered_roots=${matchedRoots.length} / total_roots=${roots.length}`);
     }
     renderNodes(pf, roots, 0, b, out);
     if (pf.ambient.length > 0) {
@@ -943,10 +949,17 @@ export function renderJson(
         roots = [b.root_call_id];
       }
     }
+    const stats = forestStats(pf);
+    const totalRoots = roots.length;
+    const filteredTrees = roots.map((c) => nodeJson(pf.nodes.get(c)!, 0)).filter((j) => j !== null);
+    if (b.focus !== null) {
+      stats["total_roots"] = totalRoots;
+      stats["filtered_roots"] = filteredTrees.length;
+    }
     const entry: Rec = {
       pid: p,
-      stats: forestStats(pf),
-      trees: roots.map((c) => nodeJson(pf.nodes.get(c)!, 0)).filter((j) => j !== null),
+      stats,
+      trees: filteredTrees,
     };
     if (pf.ambient.length > 0) {
       const byLog: Rec = {};
@@ -1083,5 +1096,98 @@ export function callDetail(
       note: "异步边界软链（不伪造父子边；call_id 链在异步边界断开是原版语义）",
     };
   }
+  // P1-1: 根调用调度来源推断（scheduled_by）
+  if (n.parent === null || n.parent === 0) {
+    const sched = loadSchedulerIndex(fsSet.traceRoot);
+    out["scheduled_by"] = inferScheduledBy(
+      sched,
+      pid,
+      n.call_id,
+      n.ts_ms,
+      fi?.url || "",
+      fi?.line || 0,
+      fi?.column || 0,
+      fi?.name || "",
+      n.kind,
+    );
+  }
   return out;
+}
+
+/** P1-1 & P1-3: 列出指定进程/时间窗内的全部 root 调用时间线（含 scheduled_by 调度来源）。 */
+export function listRootCalls(
+  fsSet: ForestSet,
+  opts: {
+    pid?: number | null;
+    time_range?: [number, number] | null;
+    min_duration_us?: number;
+    focus?: string | null;
+    include_scheduled_by?: boolean;
+    limit?: number;
+  } = {},
+): Rec {
+  const pids = opts.pid !== undefined && opts.pid !== null && fsSet.forests.has(opts.pid)
+    ? [opts.pid]
+    : [...fsSet.forests.keys()];
+  const limit = Math.min(Math.max(opts.limit ?? 100, 1), 500);
+  const minDur = Math.max(opts.min_duration_us ?? 0, 0);
+  const focus = opts.focus || null;
+  const tr = opts.time_range || null;
+  const sched = opts.include_scheduled_by ? loadSchedulerIndex(fsSet.traceRoot) : null;
+
+  const rootsOut: Rec[] = [];
+  let totalRoots = 0;
+  let filteredRoots = 0;
+  const b = defaultBudget();
+  b.focus = focus;
+
+  for (const p of pids) {
+    const pf = fsSet.forests.get(p)!;
+    totalRoots += pf.roots.length;
+    for (const cid of pf.roots) {
+      const n = pf.nodes.get(cid)!;
+      if (minDur > 0 && n.duration_us < minDur && !n.exception) continue;
+      if (tr && (n.ts_ms < tr[0] || n.ts_ms > tr[1])) continue;
+      if (focus && !subtreeKeep(n, pf, b)) continue;
+      filteredRoots += 1;
+      if (rootsOut.length >= limit) continue;
+      const fi = funcOf(pf, n.func_id);
+      const item: Rec = {
+        pid: p,
+        call_id: n.call_id,
+        ts_ms: n.ts_ms,
+        duration_us: n.duration_us,
+        kind: n.kind,
+        func_id: n.func_id,
+        func: fi ? funcInfoToDict(fi) : null,
+        children_count: n.children.length,
+        effects_count: n.effects.length,
+        flows_count: n.flows.length,
+        exception: n.exception,
+      };
+      if (sched) {
+        item["scheduled_by"] = inferScheduledBy(
+          sched,
+          p,
+          n.call_id,
+          n.ts_ms,
+          fi?.url || "",
+          fi?.line || 0,
+          fi?.column || 0,
+          fi?.name || "",
+          n.kind,
+        );
+      }
+      rootsOut.push(item);
+    }
+  }
+  rootsOut.sort((a, b2) => ((a["ts_ms"] as number) || 0) - ((b2["ts_ms"] as number) || 0));
+  return {
+    pids,
+    total_roots: totalRoots,
+    filtered_roots: filteredRoots,
+    returned: rootsOut.length,
+    truncated: filteredRoots > rootsOut.length,
+    roots: rootsOut,
+  };
 }
