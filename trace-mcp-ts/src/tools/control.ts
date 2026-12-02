@@ -310,12 +310,17 @@ function countLines(p: string): number {
 tool(
   "browser_navigate",
   "Navigate the page via CDP Page.navigate (no Runtime.enable — minimal " +
-  "detectability footprint).",
+  "detectability footprint). Optional preload_script injects controlled JS via " +
+  "Page.addScriptToEvaluateOnNewDocument before any page script executes (e.g. degraded-host testing).",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       url: { type: "string" },
+      preload_script: {
+        type: "string",
+        description: "optional JS source injected before page scripts via CDP Page.addScriptToEvaluateOnNewDocument",
+      },
       wait_until: {
         type: "string", enum: ["load", "idle", "ms"], default: "load",
       },
@@ -328,8 +333,16 @@ tool(
   const s = sessionOf(args, m);
   const cli = cdpFor(s);
   const t0 = Date.now();
+  let preloadIdentifier: string | null = null;
   let res: Record<string, any>;
   try {
+    if (typeof args["preload_script"] === "string" && args["preload_script"].length > 0) {
+      const pre = await cli.addScriptToEvaluateOnNewDocument(
+        args["preload_script"],
+        args["timeout_ms"] !== undefined ? Math.min(args["timeout_ms"], 10000) : 10000,
+      );
+      preloadIdentifier = typeof pre["identifier"] === "string" ? pre["identifier"] : null;
+    }
     res = await cli.navigate(
       args["url"], args["timeout_ms"] !== undefined ? args["timeout_ms"] : 30000);
   } catch (e) {
@@ -346,6 +359,7 @@ tool(
     loader_id: res["loaderId"],
     error_text: res["errorText"],
     final_url: args["url"],
+    ...(preloadIdentifier ? { preload_script_id: preloadIdentifier } : {}),
     ts_start_ms: t0,
     ts_end_ms: t1,
   });

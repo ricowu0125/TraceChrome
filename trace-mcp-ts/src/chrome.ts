@@ -161,7 +161,7 @@ export function startChrome(
     `--remote-debugging-port=${devtoolsPort}`,
   );
   if (extraArgs) argv.push(...extraArgs);
-  if (url) argv.push(url);
+  argv.push(url || "about:blank");
 
   const chromeLogPath = path.join(s.trace_root, "chrome.log");
   const logf = fs.openSync(chromeLogPath, "a");

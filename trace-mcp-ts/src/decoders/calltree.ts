@@ -40,6 +40,7 @@ export interface CallNode {
   incomplete: boolean; // 父链断裂 / leave 无 enter（截断孤儿）
   broken_parent: number | null; // 父链断裂时保留原父引用（诊断）
   async_from: number | null; // 异步边界软链（不伪造父子边）
+  args_preview?: string; // 若开启 detail 捕获 args，记录摘要供分支前回溯
   source: "jsonl" | "jsct" | "jsonl+jsct";
   _order: number; // 稳定排序键（jsonl 行序 / bin 槽序）
 }
@@ -332,6 +333,10 @@ function buildPid(pf: PidForest, jsonlPath: string | null, binPath: string): voi
       n.ts_ms = toInt(rec["ts"]);
       n.duration_us = toInt(rec["duration_us"]);
       n.exception = !!rec["exception"];
+      if (rec["args"] !== undefined) {
+        const s = typeof rec["args"] === "string" ? rec["args"] : JSON.stringify(rec["args"]);
+        n.args_preview = s.length > 160 ? s.slice(0, 160) + "…" : s;
+      }
       n._order = order;
       order += 1;
     }
@@ -997,11 +1002,14 @@ export function renderJson(
 export function callDetail(
   fsSet: ForestSet, pid: number, callId: number,
   sourceContextLines = 5,
+  opts?: { direction?: "children" | "ancestors" | "both"; maxAncestors?: number },
 ): Rec | null {
   const pf = fsSet.forests.get(pid);
   if (pf === undefined) return null;
   const n = pf.nodes.get(callId);
   if (n === undefined) return null;
+  const direction = opts?.direction || "children";
+  const maxAncestors = Math.min(Math.max(opts?.maxAncestors ?? 20, 1), 100);
   const fi = funcOf(pf, n.func_id);
   const out: Rec = {
     pid,
@@ -1030,19 +1038,60 @@ export function callDetail(
     const p = pf.nodes.get(n.parent)!;
     out["parent"] = nodeToDict(p, funcOf(pf, p.func_id));
   }
+  // 4.2 分支前回溯：向上遍历调用栈，返回最近 K 个祖先调用（含专门筛选的 scripted_ancestors）
+  if (direction === "ancestors" || direction === "both") {
+    const allAncestors: Rec[] = [];
+    const scriptedAncestors: Rec[] = [];
+    const seen = new Set<number>([callId]);
+    let curParent = n.parent;
+    while (curParent !== null && curParent !== 0 && !seen.has(curParent) && allAncestors.length < maxAncestors) {
+      seen.add(curParent);
+      const anc = pf.nodes.get(curParent);
+      if (!anc) break;
+      const afi = funcOf(pf, anc.func_id);
+      const isScripted = anc.kind === "scripted" || anc.kind === "Scripted" ||
+        (afi !== null && (afi.kind === "scripted" || afi.kind === "Scripted" || afi.kind === "eval" || !!afi.url));
+      const ancEntry: Rec = {
+        call_id: anc.call_id,
+        parent_call_id: anc.parent || 0,
+        depth: anc.depth,
+        kind: anc.kind,
+        is_scripted: isScripted,
+        func_id: anc.func_id,
+        func: afi ? funcInfoToDict(afi) : null,
+        duration_us: anc.duration_us,
+        ts_ms: anc.ts_ms,
+        exception: anc.exception,
+        effects_count: anc.effects.length,
+        ...(anc.args_preview ? { args_preview: anc.args_preview } : {}),
+      };
+      allAncestors.push(ancEntry);
+      if (isScripted) scriptedAncestors.push(ancEntry);
+      curParent = anc.parent;
+    }
+    out["ancestors"] = {
+      count: allAncestors.length,
+      scripted_count: scriptedAncestors.length,
+      truncated: curParent !== null && curParent !== 0 && pf.nodes.has(curParent),
+      chain: allAncestors,
+      scripted_ancestors: scriptedAncestors,
+    };
+  }
   // 子调用摘要
-  const kids = n.children.map((c) => pf.nodes.get(c)!);
-  out["children"] = {
-    count: kids.length,
-    summary: kids.slice(0, 50).map((k) => ({
-      call_id: k.call_id,
-      kind: k.kind,
-      func: funcOf(pf, k.func_id) ? funcInfoToDict(funcOf(pf, k.func_id)!) : null,
-      duration_us: k.duration_us,
-      exception: k.exception,
-    })),
-    truncated: kids.length > 50,
-  };
+  if (direction === "children" || direction === "both") {
+    const kids = n.children.map((c) => pf.nodes.get(c)!);
+    out["children"] = {
+      count: kids.length,
+      summary: kids.slice(0, 50).map((k) => ({
+        call_id: k.call_id,
+        kind: k.kind,
+        func: funcOf(pf, k.func_id) ? funcInfoToDict(funcOf(pf, k.func_id)!) : null,
+        duration_us: k.duration_us,
+        exception: k.exception,
+      })),
+      truncated: kids.length > 50,
+    };
+  }
   // 挂载的 DOM/网络记录
   const sortedEffects = [...n.effects].sort((a, c) => {
     const sa = a["seq"], sc = c["seq"];

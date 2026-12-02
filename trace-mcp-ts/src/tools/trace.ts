@@ -142,10 +142,12 @@ tool(
     world: r.world,
   }));
   const workerInstances = ctxReg.workerInstances.slice(0, 40).map((w) => ({
+    worker_instance_id: w.worker_instance_id,
     object_id: w.object_id,
     pid: w.pid,
     status: w.status,
     script_url: w.script_url,
+    creator_realm_id: w.creator_realm_id,
     creator_realm_kind: w.creator_realm_kind,
     creator_context_url: w.creator_context_url,
     creator_call_id: w.creator_call_id,
@@ -555,6 +557,20 @@ tool(
   const nextOffsets: Rec = { ...startOffsets };
   let truncatedByBudget = false;
 
+  // 1.4 / 1.5 / 2.2: Generic ObjectLineageIndex + per-canvas 2D context_state & draw_sequence_id across domtrace
+  const canvasStates = new Map<string, Record<string, unknown>>();
+  const canvasDrawCounts = new Map<string, { seqIdx: number; opsSinceRead: number }>();
+  const objectLineage = new Map<string, Rec>();
+  const callSeqToObj = new Map<string, { thisObjId: string; iface: string; member: string; argsPreview?: unknown }>();
+  const CANVAS_2D_IFACES = new Set(["CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"]);
+  const CANVAS_STATE_SETTERS = new Set([
+    "set font", "set fillStyle", "set strokeStyle", "set textBaseline",
+    "set textAlign", "set globalAlpha", "set shadowBlur", "set shadowColor",
+    "set shadowOffsetX", "set shadowOffsetY", "set lineWidth", "set direction",
+  ]);
+  const CANVAS_READ_MEMBERS = new Set(["getImageData", "toDataURL", "toBlob", "convertToBlob"]);
+  const CANVAS_TEXT_MEMBERS = new Set(["measureText", "fillText", "strokeText"]);
+
   outer:
   for (const p of paths) {
     const off0 = (startOffsets[p] as number) || 0;
@@ -568,18 +584,131 @@ tool(
       const lineEnd = off + byteLength(line) + 1;
       nextOffsets[p] = lineEnd;
       if (rec === null) continue;
+
+      // Update generic ObjectLineageIndex & per-canvas state/draw sequence BEFORE filtering
+      let ctxStateSnap: Record<string, unknown> | null = null;
+      let drawSeqMeta: { draw_sequence_id: string; ops_since_last_read: number } | null = null;
+      let lineageSnap: Rec | null = null;
+      if (log === "domtrace") {
+        const rtype = String(rec["type"] || "");
+        const iface = String(rec["interface"] || "");
+        const member = String(rec["member"] || "");
+        const thisObj = rec["thisObj"] as Rec | undefined;
+        const valObj = rec["valueObj"] as Rec | undefined;
+        const objId = thisObj && typeof thisObj["id"] === "string" ? thisObj["id"] : "";
+        const valObjId = valObj && typeof valObj["id"] === "string" ? valObj["id"] : "";
+        const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+        const seqNum = typeof rec["seq"] === "number" ? rec["seq"] : 0;
+
+        // Track generic object creation / return lineage across ALL interfaces
+        if (valObjId && valObjId !== objId && (rtype === "call" || rtype === "construct" || rtype === "get")) {
+          const argObjs = Array.isArray(rec["argObjs"]) ? (rec["argObjs"] as Rec[]) : [];
+          const firstArgObj = argObjs.length > 0 ? argObjs[0] : null;
+          const lin: Rec = {
+            created_by: `${iface}.${member}`,
+            created_by_seq: seqNum,
+            ...(objId ? { owner_object_id: objId, owner_class: thisObj?.["class"] } : {}),
+            ...(firstArgObj && typeof firstArgObj["id"] === "string"
+              ? {
+                  target_object_id: firstArgObj["id"],
+                  target_class: firstArgObj["class"],
+                  ...(member === "getComputedStyle" ? { target_element_id: firstArgObj["id"] } : {}),
+                }
+              : {}),
+            ...(Array.isArray(rec["args"]) && (rec["args"] as unknown[]).length > 0
+              ? { args_preview: truncateText(JSON.stringify(rec["args"]), 120) }
+              : {}),
+          };
+          objectLineage.set(`${pid}:${valObjId}`, lin);
+        } else if (rtype === "construct" && valObjId) {
+          objectLineage.set(`${pid}:${valObjId}`, {
+            created_by: `${iface}.constructor`,
+            created_by_seq: seqNum,
+            ...(Array.isArray(rec["args"]) && (rec["args"] as unknown[]).length > 0
+              ? { args_preview: truncateText(JSON.stringify(rec["args"]), 120) }
+              : {}),
+          });
+        }
+
+        // Remember call_seq -> receiver object for promise_settle correlation
+        if (seqNum > 0 && (rtype === "call" || rtype === "get") && rec["promise_id"] !== undefined) {
+          callSeqToObj.set(`${pid}:${seqNum}`, {
+            thisObjId: objId,
+            iface,
+            member,
+            ...(Array.isArray(rec["args"]) && (rec["args"] as unknown[]).length > 0
+              ? { argsPreview: truncateText(JSON.stringify(rec["args"]), 120) }
+              : {}),
+          });
+        }
+
+        // Lookup lineage for current record's thisObj (or promise_settle's originating call_seq)
+        if (rtype === "promise_settle" && typeof rec["call_seq"] === "number" && rec["call_seq"] > 0) {
+          const cinfo = callSeqToObj.get(`${pid}:${rec["call_seq"]}`);
+          if (cinfo) {
+            const recvLin = cinfo.thisObjId ? objectLineage.get(`${pid}:${cinfo.thisObjId}`) : undefined;
+            if (recvLin || cinfo.argsPreview !== undefined) {
+              lineageSnap = {
+                ...(recvLin || {}),
+                ...(cinfo.thisObjId ? { receiver_object_id: cinfo.thisObjId } : {}),
+                ...(cinfo.argsPreview !== undefined ? { call_args_preview: cinfo.argsPreview } : {}),
+              };
+            }
+          }
+        } else if (objId && rtype !== "construct") {
+          const lin = objectLineage.get(`${pid}:${objId}`);
+          if (lin) lineageSnap = lin;
+        }
+
+        if (objId && (CANVAS_2D_IFACES.has(iface) || iface === "HTMLCanvasElement" || iface === "OffscreenCanvas")) {
+          const ckey = `${pid}:${objId}`;
+          if (CANVAS_STATE_SETTERS.has(member)) {
+            let st = canvasStates.get(ckey);
+            if (!st) { st = {}; canvasStates.set(ckey, st); }
+            st[member.slice(4)] = rec["value"];
+          }
+          let dc = canvasDrawCounts.get(ckey);
+          if (!dc) { dc = { seqIdx: 0, opsSinceRead: 0 }; canvasDrawCounts.set(ckey, dc); }
+          if (CANVAS_READ_MEMBERS.has(member)) {
+            dc.seqIdx += 1;
+            drawSeqMeta = {
+              draw_sequence_id: `${pid}:${objId}:${dc.seqIdx}`,
+              ops_since_last_read: dc.opsSinceRead,
+            };
+            dc.opsSinceRead = 0;
+          } else if (CANVAS_2D_IFACES.has(iface) && !member.startsWith("get ")) {
+            dc.opsSinceRead += 1;
+          }
+          if (CANVAS_TEXT_MEMBERS.has(member)) {
+            const st = canvasStates.get(ckey);
+            if (st && Object.keys(st).length > 0) ctxStateSnap = { ...st };
+          }
+        }
+      }
+
       const enriched = enrichRecordWithRealm(rec, ctxReg);
+      if (lineageSnap) enriched["object_lineage"] = lineageSnap;
+      if (ctxStateSnap) enriched["context_state"] = ctxStateSnap;
+      if (drawSeqMeta) {
+        enriched["draw_sequence_id"] = drawSeqMeta.draw_sequence_id;
+        enriched["ops_since_last_read"] = drawSeqMeta.ops_since_last_read;
+      }
+      // 1.3: Ensure promise_settle exposes normalized resolved_value alongside value / bufferSummary
+      if (enriched["type"] === "promise_settle" && enriched["state"] === "fulfilled" && enriched["resolved_value"] === undefined) {
+        enriched["resolved_value"] = enriched["bufferSummary"] !== undefined ? enriched["bufferSummary"] : enriched["value"];
+      }
+
       if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) continue;
       if (where && !matchWhere(enriched, where)) continue;
       const item = mode === "raw"
         ? (() => {
             const out: Rec = { ...enriched };
             if (typeof enriched["value"] === "string") {
-              const p = parseAllowedJsonValue(enriched["value"]);
-              if (p.status === "parsed_json") {
-                out["value_parsed"] = p.parsed;
+              const p2 = parseAllowedJsonValue(enriched["value"]);
+              if (p2.status === "parsed_json") {
+                out["value_parsed"] = p2.parsed;
                 out["value_parse_status"] = "parsed_json";
-              } else if (p.status === "invalid_json") {
+              } else if (p2.status === "invalid_json") {
                 out["value_parse_status"] = "invalid_json";
               }
             }
@@ -998,14 +1127,22 @@ tool(
   "get_call_detail",
   "Full detail of one call: enter/leave slot fields (parent, depth, " +
   "opcode/pc or noPc tag), func dict metadata, source context lines " +
-  "(script_<sha>.js around dict line), children summary, and all " +
-  "DOM/network records attached via origin_call_id.",
+  "(script_<sha>.js around dict line), children summary, optional backward " +
+  "ancestor chain (direction='ancestors'|'both' for branch decision trace), " +
+  "and all DOM/network records attached via origin_call_id.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       pid: { type: "integer" },
       call_id: { type: "integer" },
+      direction: {
+        type: "string",
+        enum: ["children", "ancestors", "both"],
+        default: "children",
+        description: "'children' (default), 'ancestors' (backward call-stack trace to nearest Scripted fun_calls), or 'both'",
+      },
+      max_ancestors: { type: "integer", default: 20, maximum: 100 },
       source_context_lines: { type: "integer", default: 5, maximum: 50 },
     },
     required: ["pid", "call_id"],
@@ -1027,7 +1164,9 @@ tool(
       `pid ${pid} has no jscall forest; known: ${[...fsSet.forests.keys()]}`);
   }
   const nCtx = Math.min(Math.max(intOr(args["source_context_lines"], 5), 0), 50);
-  const d = ct.callDetail(fsSet, pid, callId, nCtx);
+  const direction = (args["direction"] as "children" | "ancestors" | "both") || "children";
+  const maxAncestors = Math.min(Math.max(intOr(args["max_ancestors"], 20), 1), 100);
+  const d = ct.callDetail(fsSet, pid, callId, nCtx, { direction, maxAncestors });
   if (d === null) {
     throw new ToolError(
       `call (pid=${pid}, call_id=${callId}) not found; use get_call_tree to list call_ids`);

@@ -14,6 +14,7 @@ export const HARD_LIMIT = 500;
 export const DEFAULT_LIMIT = 50;
 export const MAX_TEXT_BYTES = 256 * 1024;
 export const COMPACT_VALUE_MAX = 80;
+export const COMPACT_OBJECT_MAX = 512;
 
 export class ToolError extends Error {
   constructor(msg: string) {
@@ -70,7 +71,8 @@ export function truncateText(s: unknown, n = COMPACT_VALUE_MAX): unknown {
 export function compactRecord(
   rec: Record<string, any>, file?: string | null, offset?: number | null,
 ): Record<string, any> {
-  /** compact 模式：stack 折叠 top-1、value/valueObj 截 80 字符、附 _file/_offset。 */
+  /** compact 模式：stack 折叠 top-1；小对象(<512B，如 DOMRect/TextMetrics/Error/ImageData)不截断，
+   * 字符串超过 80 字符截断；保留 value_type/arg_types/argObjs/bufferSummary/rejected_reason/exception_detail。 */
   const out = { ...rec };
   const stack = out["stack"];
   if (Array.isArray(stack) && stack.length > 0) {
@@ -82,7 +84,10 @@ export function compactRecord(
       if (typeof v === "string") {
         out[k] = truncateText(v);
       } else if (v !== null && typeof v === "object") {
-        out[k] = truncateText(JSON.stringify(v));
+        const s = JSON.stringify(v);
+        if (s.length > COMPACT_OBJECT_MAX) {
+          out[k] = truncateText(s, COMPACT_OBJECT_MAX);
+        }
       }
     }
   }

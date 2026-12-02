@@ -8,7 +8,7 @@
 
 TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱运行时分析的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
 
-编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.2.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0) 下载。
+编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.5.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.5.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.5.0) 下载。
 
 ---
 
@@ -16,9 +16,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 | 路径 | 作用 |
 |---|---|
-| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.3.0`，提供 **29 个工具**：启动/停止浏览器、CDP 导航、`eval_js`、调用树/根调度溯源、按 Realm 聚合宿主 API 调用面、脚本清单与字节切片、异常去重、跨会话 diff、postMessage 关联、网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
-| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 29 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、21 份标准 DOM/BOM 语义卡、通用客户端运行时架构速查表与证据门禁） |
-| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 29 个工具完整使用手册 |
+| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.5.0`，提供 **32 个工具**：启动/停止浏览器、CDP 导航与受控 `preload_script` 注入、`eval_js`、调用树/根调度与分支祖先回溯、按 Realm+Worker 聚合宿主 API 调用面与分页、脚本 `1→N` 溯源与字节切片、二进制 Blob 解码、`Canvas/WebGL/WebAudio` 操作序列分组、决策前宿主窗口探针、异常去重、跨会话 diff、postMessage 关联、网络/Wasm 跟踪读取；HTTP 常驻入口 `node dist/node-main.js`，stdio 入口 `node dist/server-main.js`） |
+| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 32 工具第一性原理取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、21 份标准 DOM/BOM 语义卡、通用客户端运行时架构速查表与证据门禁） |
+| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 32 个工具完整使用手册 |
 
 ---
 
@@ -26,9 +26,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 在 Apple Silicon Mac（macOS 12+，Node 18+）上，只需下载 Release 中的 `Chromium.app` 并构建 `trace-mcp-ts` 即可启动服务。
 
-### 1. 下载并准备 `Chromium.app`（当前版本：`v0.2.0`）
+### 1. 下载并准备 `Chromium.app`（当前版本：`v0.5.0`）
 
-从 [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0) 下载 `TraceChromium-v0.2.0-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`（包内 `Chromium.app/Contents/TraceChrome-VERSION.txt` 可查看当前构建版本信息）。
+从 [GitHub Releases (`v0.5.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.5.0) 下载 `TraceChromium-v0.5.0-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`（包内 `Chromium.app/Contents/TraceChrome-VERSION.txt` 可查看当前构建版本信息）。
 
 > **注意**：
 > - 发行版仅带链接器 ad-hoc 签名，未公证；首次运行前若被 macOS Gatekeeper 拦截，请执行：
@@ -406,6 +406,18 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 ## 五、版本更新记录（Changelog）
 
+### `v0.5.0`（2026-12-02，Chromium `149.0.7796.0` 内核全平台对象与入/出参类型体系升级 + `trace-mcp-ts` 29 → 32 工具）
+- **发行包**：`TraceChromium-v0.5.0-149.0.7796.0-arm64-mac.zip`
+- **Chromium 内核全平台值与类型体系升级**：
+  - **入参/出参精确类型与对象身份全量记录**：每条记录统一输出 `value_type`（精确 V8 类型/宿主类名），`call`/`construct` 同步输出 `arg_types`（1:1 对齐 `args`）、`argObjs`（全部对象入参的 `{index, id, class}`）与 `argBuffers`（含 `gl.readPixels`/`crypto.getRandomValues`/`AudioBuffer.copyFromChannel`/`FileSystemSyncAccessHandle.read` 等原地出参缓冲区调用后完整内容）；补齐 `BigInt`/`RegExp`/`Function`/`SharedArrayBuffer` 序列化。
+  - **TypedArray / ArrayBuffer / DataView 数值展开与内容寻址落盘**：支持 IEEE-754 `Float16Array`、`Float32Array`、`Float64Array`、`Uint8ClampedArray` 等全类型解码，输出按元素类型解码的 `head`（前 32 数值）、`stats: {min, max, nonZero}` 与 SHA256 内容寻址落盘引用 `full_ref: "blobs/<sha256_16>_<len>.bin"`（可用 `MOZ_DOM_TRACE_BLOB_MAX_BYTES` 调整上限，默认 4MB）。
+  - **60+ Web API 宿主值对象全量展开 & 集合快照**：覆盖 Canvas（`ImageData` 自动附带像素 `bufferSummary`+`full_ref`、`ImageBitmap`、`TextMetrics` 12 字段）、WebGPU（`GPUAdapter`/`GPUAdapterInfo`/`GPUSupportedLimits` 31 项限值）、WebAudio（`AudioBuffer`/`AudioDestinationNode`/`AudioParam`/`AnalyserNode`/`DynamicsCompressorNode`）、WebRTC/Media/Devices/Crypto/Storage/Performance/CSSOM 与细粒度 DOM 事件，以及 `DOMRectList`/`RTCStatsReport`/`FormData` 等集合自动 `entriesSnapshot`。
+  - **Error / DOMException 完整形态 & Promise 生命周期**：所有同步异常（`exception_detail`）与异步 Promise reject（`rejected_reason`）完整记录 `{name, message, code}`；`WatchPromise` 覆盖 `call` 与 Promise-returning `get`，使用 `GetCreationContext` 避免跨 iframe 丢失 settle，并通过 `call_seq` + `promise_id` 双向绑定。
+- **`trace-mcp-ts` 升级至 `0.5.0`（29 → 32 工具）**：
+  - 新增 **`get_blob`**（支持 `float16`/`float32`/`uint8clamped` 等 12 种 dtype 分页解码与 `hex`/`base64` 读取）、**`get_canvas_sequences`**（支持 `canvas2d`/`webgl`/`webaudio` 三类状态机按读回切分 `draw_sequence_id` 并拉取完整操作指令）与 **`get_decision_probe`**（按决策 `seq` 或 `postMessage` 关键字回溯前 N 条同 Realm 及其 Worker 宿主读取）。
+  - 通用 **`ObjectLineageIndex`**：`get_records` 自动为任意对象访问与 `promise_settle` 附带 `object_lineage`（如 `CSSStyleDeclaration.get fontFamily` 直接带 `target_element_id`、`FontFace.load` settle 直接带构造字体名、`MediaQueryList.get matches` 直接带媒体查询串）；`measureText` 自动回填 `context_state`；`compact` 模式保留 `< 512B` 小对象（如 `DOMRect` 8 字段）不截断。
+  - `get_api_footprint` 支持 `include_workers_of` 合并 Worker 读取、独立 `worker_instance_id` 与 `cursor`/`next_cursor` 真分页；`get_call_detail` 新增 `direction: "ancestors"|"both"` 分支前回溯；`get_messages` 补充 `sender_call_id` / `receiver_call_id` / `receiver_task_id`；`browser_navigate` 支持 `preload_script`（CDP `Page.addScriptToEvaluateOnNewDocument`）。
+
 ### `v0.4.0`（2026-12-02，`trace-mcp-ts` 归属正确性、消息生命周期、脚本溯源与值规范化修复）
 - **T01 Worker HTTP 执行 Realm 精确归属**：通过 `(origin_pid, origin_call_id)` 与线程 `tid` 关联解析真实执行上下文，区分 `realm_kind`（`execution_realm_id` / `execution_context_id`）与 `creator_realm_kind`（如 `worker` 执行 vs `iframe` 创建），避免共享 PID 下误标为 `iframe`。
 - **T02 / T03 / T06 跨 Realm 消息生命周期修复**：`get_messages` 强制通道类型与 `target_origin` 兼容（Worker 消息绝不与 Window 心跳误配对）、按 `eventId` 归并多 listener 为单条 delivery（`listener_count`）、严格区分 `Worker` 句柄对象回调（所属 `window`/`iframe`）与 `WorkerGlobalScope` 回调（`worker`），并将抛异常的 `postMessage` 隔离到 `failed_attempts`（不计入 `total_sends`）；`get_api_footprint` 补充 `attempts`/`succeeded`/`failed`/`sample_exception`。
@@ -455,7 +467,7 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 TraceChrome is a macOS Apple Silicon browser distribution (`Chromium.app`) engineered for kernel-level browser behavior tracing, Web security research, and high-fidelity JavaScript runtime analysis, paired with a pure-Node MCP server (`trace-mcp-ts`) supporting both Streamable HTTP and stdio transports.
 
-Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0).
+Prebuilt macOS arm64 browser binaries (latest version: **`v0.5.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.5.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.5.0).
 
 ---
 
@@ -463,9 +475,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Ch
 
 | Path | Description |
 |---|---|
-| `trace-mcp-ts/` | Core MCP server (`v0.3.0`) with dual Streamable HTTP & stdio transports (**29 tools** covering browser lifecycle, minimal CDP navigation, `eval_js`, causal call trees, root scheduling causes, per-realm host API footprints, script listing & byte slicing, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 29-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` host observer, 21 standard DOM/BOM spec cards, a de-biased client-runtime architecture cheatsheet, and strict evidence gates) |
-| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 29-tool MCP manual |
+| `trace-mcp-ts/` | Core MCP server (`v0.5.0`) with dual Streamable HTTP & stdio transports (**32 tools** covering browser lifecycle, minimal CDP navigation + `preload_script`, `eval_js`, causal call trees, root scheduling & backward ancestor traces, per-realm+worker host API footprints with cursor pagination, `1→N` script provenance & byte slicing, binary blob decoding, `Canvas/WebGL/WebAudio` sequence grouping, decision-window probes, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
+| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 32-tool TraceChrome MCP first-principles forensics loop, patched `assets/rtproxy.js` host observer, 21 standard DOM/BOM spec cards, a de-biased client-runtime architecture cheatsheet, and strict evidence gates) |
+| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 32-tool MCP manual |
 
 ---
 
@@ -473,9 +485,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.2.0`**, based on Ch
 
 On Apple Silicon Macs (macOS 12+, Node 18+), download `Chromium.app` from GitHub Releases and build `trace-mcp-ts`.
 
-### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.2.0`)
+### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.5.0`)
 
-Download `TraceChromium-v0.2.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.2.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.2.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
+Download `TraceChromium-v0.5.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.5.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.5.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
 
 > **Note**:
 > - The release binary uses linker ad-hoc signing and is not notarized. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
@@ -721,6 +733,18 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ---
 
 ## 5. Changelog
+
+### `v0.5.0` (2026-12-02, Chromium `149.0.7796.0` Full-Platform Object/Type/Blob Kernel Upgrade + `trace-mcp-ts` 29 → 32 Tools)
+- **Release Archive**: `TraceChromium-v0.5.0-149.0.7796.0-arm64-mac.zip`
+- **Chromium Kernel Value, Type & Binary Blob Upgrades**:
+  - **Explicit Input/Output Types & Object Identity**: Every record now emits `value_type`; `call`/`construct` records emit `arg_types` (1:1 aligned with `args`), `argObjs` (`{index, id, class}` for all object arguments), and `argBuffers` (including post-call contents of in-place out-param buffers like `gl.readPixels`, `crypto.getRandomValues`, `AudioBuffer.copyFromChannel`, `FileSystemSyncAccessHandle.read`); added `BigInt`, `RegExp`, `Function`, and `SharedArrayBuffer` serialization.
+  - **TypedArray / ArrayBuffer / DataView Decoding & Content-Addressable Blob Dumps**: Supports IEEE-754 `Float16Array`, `Float32Array`, `Float64Array`, `Uint8ClampedArray`, and all TypedArray/Buffer views with typed numeric `head` (first 32 elements), `stats: {min, max, nonZero}`, and atomic deduplicated `full_ref: "blobs/<sha256_16>_<len>.bin"` (4 MB per-blob default via `MOZ_DOM_TRACE_BLOB_MAX_BYTES`).
+  - **60+ Host Value Objects & Collection Snapshots**: Expands Canvas (`ImageData` with auto pixel `bufferSummary` + `full_ref`, `ImageBitmap`, 12-field `TextMetrics`), WebGPU (`GPUAdapter`, `GPUAdapterInfo`, all 31 `GPUSupportedLimits`), WebAudio (`AudioBuffer`, `AudioDestinationNode`, `AudioParam`, `AnalyserNode`, `DynamicsCompressorNode`), WebRTC/Media/Crypto/Storage/Performance/CSSOM, granular DOM events, and `DOMRectList`/`RTCStatsReport`/`FormData` `entriesSnapshot`.
+  - **Structured Error/DOMException & Complete Promise Lifecycle**: Captures `{name, message, code}` on synchronous throws (`exception_detail`) and rejected promises (`rejected_reason`); `WatchPromise` covers both methods and Promise-returning getters via `GetCreationContext` with bidirectional `call_seq` + `promise_id`.
+- **`trace-mcp-ts v0.5.0` (29 → 32 Tools)**:
+  - Added **`get_blob`** (paginated decoding across 12 dtypes including `float16`/`float32` plus `hex`/`base64`), **`get_canvas_sequences`** (deterministic `draw_sequence_id` grouping across `canvas2d`, `webgl`, and `webaudio`), and **`get_decision_probe`** (preceding host + worker reads before a target decision `seq`/`postMessage`).
+  - Generic **`ObjectLineageIndex`** attaches `object_lineage` across all object reads and `promise_settle` records (`target_element_id` for `CSSStyleDeclaration`, font family for `FontFace.load` settle, media query for `MediaQueryList`); `measureText` attaches `context_state`; `compact` mode preserves small objects (`< 512B`, e.g., full 8-field `DOMRect`).
+  - `get_api_footprint` adds `include_workers_of`, distinct `worker_instance_id`, and true `cursor`/`next_cursor` pagination; `get_call_detail` adds `direction: "ancestors"|"both"` backward Scripted stack traces; `get_messages` adds `sender_call_id`/`receiver_call_id`/`receiver_task_id`; `browser_navigate` adds `preload_script` (CDP `Page.addScriptToEvaluateOnNewDocument`).
 
 ### `v0.4.0` (2026-12-02, `trace-mcp-ts` Realm Attribution, Message Lifecycle, Script Provenance & Value Normalization)
 - **T01 Accurate Worker HTTP Execution Realm**: Resolves HTTP flow execution realm via `(origin_pid, origin_call_id)` and `tid`, separating `realm_kind` / `execution_context_id` (`worker`) from `creator_realm_kind` (`iframe`) even when iframe and Worker share one renderer PID.

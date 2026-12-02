@@ -16,7 +16,7 @@ import { FuncDict, findScriptFile } from "../decoders/dict";
 import { loadContextRegistry, enrichRecordWithRealm, streamLines } from "../decoders/context";
 import { collectLogFiles, globSync, pidFromFilename } from "../tailer";
 import {
-  ToolError, clampLimit, makeResult, tool, truncateText, TOOLS,
+  ToolError, clampLimit, decodeCursor, encodeCursor, makeResult, tool, truncateText, TOOLS,
 } from "./common";
 import { getMgr, sessionOf } from "./control";
 
@@ -24,14 +24,16 @@ type Args = Record<string, any>;
 type Rec = Record<string, unknown>;
 
 // ============================================================================
-// P0-1: get_api_footprint
+// P0-1 + 2.1 + 3.1: get_api_footprint (with include_workers_of & cursor pagination)
 // ============================================================================
 tool(
   "get_api_footprint",
   "Server-side per-realm host API footprint from domtrace (run.jsonl). " +
   "Returns unique (interface, member, type) entries grouped by realm " +
   "(pid/context_id/realm_kind/execution_context_url/frame_url) with count, " +
-  "first_seq, last_seq, sample_args, and sample_value. Compact (<50KB per realm).",
+  "first_seq, last_seq, total_unique, returned, and cursor pagination (next_cursor). " +
+  "Pass include_workers_of='<pid>:<context_id>' (or 'auto') to merge reads from " +
+  "all Worker instances spawned by that realm (tagged with realm_kind & worker_instance_id).",
   {
     type: "object",
     properties: {
@@ -40,8 +42,13 @@ tool(
       context_id: { type: "integer" },
       realm_kind: { type: "string", enum: ["window", "iframe", "worker", "about_blank"] },
       url_contains: { type: "string" },
-      include_samples: { type: "boolean", default: false, description: "include sample_args/sample_value per API (default false for compact <50KB output)" },
-      limit_per_realm: { type: "integer", default: 300, description: "max unique APIs per realm (capped at 500)" },
+      include_workers_of: {
+        type: "string",
+        description: "creator realm_id ('<pid>:<context_id>') whose spawned Workers should be merged into this footprint, or 'auto' to merge workers of each matched host realm",
+      },
+      include_samples: { type: "boolean", default: false, description: "include sample_args/sample_value per API (default false for compact output)" },
+      limit_per_realm: { type: "integer", default: 200, description: "max unique APIs returned per realm per page (capped at 500)" },
+      cursor: { type: "string", description: "pagination cursor from previous response's next_cursor" },
     },
   },
 )(function getApiFootprint(this: void, args: Args, mgr?: any): Rec {
@@ -55,13 +62,50 @@ tool(
   const wantCtx = args["context_id"] !== undefined && args["context_id"] !== null ? Number(args["context_id"]) : null;
   const wantKind = args["realm_kind"] ? String(args["realm_kind"]) : null;
   const urlContains = args["url_contains"] ? String(args["url_contains"]) : null;
+  const includeWorkersOf = args["include_workers_of"] ? String(args["include_workers_of"]).trim() : null;
   const includeSamples = !!args["include_samples"];
-  const limitPerRealm = clampLimit(args["limit_per_realm"] ?? 300);
+  const limitPerRealm = clampLimit(args["limit_per_realm"] ?? 200);
+
+  let offset = 0;
+  if (args["cursor"]) {
+    try {
+      const dec = decodeCursor(String(args["cursor"]));
+      offset = Math.max(0, Number(dec["offset"] || 0));
+    } catch (e) {
+      throw new ToolError(`bad cursor: ${(e as Error).message}`);
+    }
+  }
+
+  // 2.1: Resolve worker execution_realm_ids to merge when include_workers_of is set
+  const mergedWorkerRealmToCreator = new Map<string, { creatorRealmId: string; workerInstanceId: string; scriptUrl: string }>();
+  if (includeWorkersOf && includeWorkersOf !== "auto") {
+    for (const wi of ctxReg.workersCreatedBy(includeWorkersOf)) {
+      if (wi.execution_realm_id) {
+        mergedWorkerRealmToCreator.set(wi.execution_realm_id, {
+          creatorRealmId: includeWorkersOf,
+          workerInstanceId: wi.worker_instance_id,
+          scriptUrl: wi.script_url,
+        });
+      }
+    }
+  } else if (includeWorkersOf === "auto") {
+    for (const wi of ctxReg.workerInstances) {
+      if (wi.execution_realm_id && wi.creator_realm_id) {
+        mergedWorkerRealmToCreator.set(wi.execution_realm_id, {
+          creatorRealmId: wi.creator_realm_id,
+          workerInstanceId: wi.worker_instance_id,
+          scriptUrl: wi.script_url,
+        });
+      }
+    }
+  }
 
   interface ApiBucket {
     iface: string;
     member: string;
     type: string;
+    realm_kind: string;
+    worker_instance_id?: string;
     count: number;
     succeeded: number;
     failed: number;
@@ -72,11 +116,14 @@ tool(
     sample_exception?: unknown;
   }
   interface RealmBucket {
+    realm_id: string;
     pid: number;
     context_id: number;
     realm_kind: string;
     execution_context_url: string;
     frame_url: string;
+    worker_instance_id?: string;
+    included_workers: Map<string, { worker_instance_id: string; execution_realm_id: string; script_url: string; total_calls: number }>;
     total_calls: number;
     apis: Map<string, ApiBucket>;
   }
@@ -95,36 +142,95 @@ tool(
     if (!rtype || rtype === "trace_init" || rtype === "context_init") return;
     const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
     const cid = typeof rec["context_id"] === "number" ? rec["context_id"] : 0;
-    if (wantPid !== null && pid !== wantPid) return;
-    if (wantCtx !== null && cid !== wantCtx) return;
-
     const info = ctxReg.inferForRecord(rec);
-    if (wantKind && info.realm_kind !== wantKind) return;
-    if (urlContains) {
-      const hay = `${info.execution_context_url} ${info.frame_url}`;
-      if (!hay.includes(urlContains)) return;
+    const execRealmId = info.execution_realm_id || (cid > 0 ? `${pid}:${cid}` : `${pid}:0`);
+
+    // Check if this worker record should be merged into its creator realm
+    const mergedSpec = mergedWorkerRealmToCreator.get(execRealmId) || null;
+    let targetPid = pid;
+    let targetCid = cid;
+    let targetKind = info.realm_kind;
+    let targetUrl = info.execution_context_url;
+    let targetFrameUrl = info.frame_url;
+    let targetRealmId = execRealmId;
+    let apiRealmKind = info.realm_kind;
+    let apiWorkerInstanceId: string | undefined;
+
+    if (mergedSpec) {
+      const [cpidStr, ccidStr] = mergedSpec.creatorRealmId.split(":");
+      const cpid = Number(cpidStr) || pid;
+      const ccid = Number(ccidStr) || 0;
+      const creatorRealm = ctxReg.lookup(cpid, ccid);
+      if (creatorRealm) {
+        targetPid = creatorRealm.pid;
+        targetCid = creatorRealm.context_id;
+        targetKind = creatorRealm.realm_kind;
+        targetUrl = creatorRealm.execution_context_url;
+        targetFrameUrl = creatorRealm.frame_url;
+        targetRealmId = creatorRealm.realm_id;
+      } else {
+        targetPid = cpid;
+        targetCid = ccid;
+        targetRealmId = mergedSpec.creatorRealmId;
+      }
+      apiRealmKind = "worker";
+      apiWorkerInstanceId = mergedSpec.workerInstanceId;
+    } else if (info.realm_kind === "worker") {
+      const wi = ctxReg.workerInstanceForRealm(execRealmId);
+      if (wi) apiWorkerInstanceId = wi.worker_instance_id;
+    }
+
+    if (includeWorkersOf && includeWorkersOf !== "auto") {
+      if (targetRealmId !== includeWorkersOf) return;
+    } else {
+      if (wantPid !== null && targetPid !== wantPid) return;
+      if (wantCtx !== null && targetCid !== wantCtx) return;
+      if (wantKind && targetKind !== wantKind) return;
+      if (urlContains) {
+        const hay = `${targetUrl} ${targetFrameUrl}`;
+        if (!hay.includes(urlContains)) return;
+      }
     }
 
     totalRecords += 1;
-    const realmKey = `${pid}:${cid}:${info.realm_kind}:${info.execution_context_url}`;
+    const realmKey = `${targetPid}:${targetCid}:${targetKind}:${targetUrl}`;
     let rb = realmMap.get(realmKey);
     if (!rb) {
+      const selfWi = targetKind === "worker" ? ctxReg.workerInstanceForRealm(targetRealmId) : null;
       rb = {
-        pid,
-        context_id: cid,
-        realm_kind: info.realm_kind,
-        execution_context_url: info.execution_context_url,
-        frame_url: info.frame_url,
+        realm_id: targetRealmId,
+        pid: targetPid,
+        context_id: targetCid,
+        realm_kind: targetKind,
+        execution_context_url: targetUrl,
+        frame_url: targetFrameUrl,
+        ...(selfWi ? { worker_instance_id: selfWi.worker_instance_id } : {}),
+        included_workers: new Map(),
         total_calls: 0,
         apis: new Map(),
       };
       realmMap.set(realmKey, rb);
     }
     rb.total_calls += 1;
+    if (mergedSpec) {
+      let iw = rb.included_workers.get(mergedSpec.workerInstanceId);
+      if (!iw) {
+        iw = {
+          worker_instance_id: mergedSpec.workerInstanceId,
+          execution_realm_id: execRealmId,
+          script_url: mergedSpec.scriptUrl,
+          total_calls: 0,
+        };
+        rb.included_workers.set(mergedSpec.workerInstanceId, iw);
+      }
+      iw.total_calls += 1;
+    }
 
     const iface = String(rec["interface"] || "");
     const member = String(rec["member"] || "");
-    const apiKey = `${iface}\x1f${member}\x1f${rtype}`;
+    const apiKey = mergedSpec
+      ? `${iface}\x1f${member}\x1f${rtype}\x1fworker\x1f${mergedSpec.workerInstanceId}`
+      : `${iface}\x1f${member}\x1f${rtype}`;
     const seq = typeof rec["seq"] === "number" ? rec["seq"] : null;
     const excVal = rec["exception"];
     const isFailed = !!(
@@ -138,6 +244,8 @@ tool(
         iface,
         member,
         type: rtype,
+        realm_kind: apiRealmKind,
+        ...(apiWorkerInstanceId ? { worker_instance_id: apiWorkerInstanceId } : {}),
         count: 0,
         succeeded: 0,
         failed: 0,
@@ -146,12 +254,12 @@ tool(
       };
       if (includeSamples) {
         if (rec["args"] !== undefined && (!Array.isArray(rec["args"]) || rec["args"].length > 0)) {
-          ab.sample_args = truncateText(JSON.stringify(rec["args"]), 48);
+          ab.sample_args = truncateText(JSON.stringify(rec["args"]), 64);
         }
         if (rec["value"] !== undefined && rec["value"] !== "undefined") {
           ab.sample_value = truncateText(
             typeof rec["value"] === "string" ? rec["value"] : JSON.stringify(rec["value"]),
-            48,
+            64,
           );
         }
       }
@@ -175,48 +283,64 @@ tool(
     }
   });
 
+  let anyMore = false;
   const realms = [...realmMap.values()]
     .sort((a, b) => b.total_calls - a.total_calls)
     .map((rb) => {
-      const sortedApis = [...rb.apis.values()]
-        .sort((a, b) => b.count - a.count)
-        .slice(0, limitPerRealm)
-        .map((ab) => {
-          const o: Rec = {
-            interface: ab.iface,
-            member: ab.member,
-            type: ab.type,
-            count: ab.count,
-            first_seq: ab.first_seq,
-            last_seq: ab.last_seq,
-          };
-          if (ab.failed > 0) {
-            o["attempts"] = ab.count;
-            o["succeeded"] = ab.succeeded;
-            o["failed"] = ab.failed;
-            if (ab.sample_exception !== undefined) o["sample_exception"] = ab.sample_exception;
-          }
-          if (ab.sample_args !== undefined) o["sample_args"] = ab.sample_args;
-          if (ab.sample_value !== undefined) o["sample_value"] = ab.sample_value;
-          return o;
-        });
+      const allSorted = [...rb.apis.values()].sort((a, b) => b.count - a.count || a.iface.localeCompare(b.iface));
+      const slice = allSorted.slice(offset, offset + limitPerRealm);
+      const hasMore = offset + slice.length < allSorted.length;
+      if (hasMore) anyMore = true;
+      const sortedApis = slice.map((ab) => {
+        const o: Rec = {
+          interface: ab.iface,
+          member: ab.member,
+          type: ab.type,
+          count: ab.count,
+          first_seq: ab.first_seq,
+          last_seq: ab.last_seq,
+        };
+        if (includeWorkersOf) o["realm_kind"] = ab.realm_kind;
+        if (ab.worker_instance_id) o["worker_instance_id"] = ab.worker_instance_id;
+        if (ab.failed > 0) {
+          o["attempts"] = ab.count;
+          o["succeeded"] = ab.succeeded;
+          o["failed"] = ab.failed;
+          if (ab.sample_exception !== undefined) o["sample_exception"] = ab.sample_exception;
+        }
+        if (ab.sample_args !== undefined) o["sample_args"] = ab.sample_args;
+        if (ab.sample_value !== undefined) o["sample_value"] = ab.sample_value;
+        return o;
+      });
       return {
+        realm_id: rb.realm_id,
         pid: rb.pid,
         context_id: rb.context_id,
         realm_kind: rb.realm_kind,
+        ...(rb.worker_instance_id ? { worker_instance_id: rb.worker_instance_id } : {}),
         execution_context_url: rb.execution_context_url,
         frame_url: rb.frame_url,
+        ...(rb.included_workers.size > 0 ? { included_workers: [...rb.included_workers.values()] } : {}),
         total_calls: rb.total_calls,
-        unique_apis: rb.apis.size,
-        truncated: rb.apis.size > sortedApis.length,
+        unique_apis: allSorted.length,
+        total_unique: allSorted.length,
+        offset,
+        returned: sortedApis.length,
+        truncated: hasMore,
         apis: sortedApis,
       };
     });
+
+  const nextCursor = anyMore ? encodeCursor({ offset: offset + limitPerRealm }) : null;
 
   return makeResult({
     session_id: s.session_id,
     total_records: totalRecords,
     realm_count: realms.length,
+    limit_per_realm: limitPerRealm,
+    offset,
+    next_cursor: nextCursor,
+    truncated: anyMore,
     realms,
   }, { traceRoot: s.trace_root, toolName: "get_api_footprint" });
 });
@@ -1128,12 +1252,16 @@ tool(
 
       const info = ctxReg.inferForRecord(rec);
       const callArgs = Array.isArray(rec["args"]) ? rec["args"] : [];
+      const argTypes = Array.isArray(rec["arg_types"]) ? rec["arg_types"] : [];
       const payload = callArgs[0];
       const channel = String(rec["interface"] || "Window");
       const targetOrigin = channel === "Window" && typeof callArgs[1] === "string" ? callArgs[1] : null;
-      const dataType = payload === null ? "null" : Array.isArray(payload) ? "array" : typeof payload;
+      const dataType = typeof argTypes[0] === "string"
+        ? argTypes[0]
+        : (payload === null ? "null" : Array.isArray(payload) ? "array" : typeof payload);
       const thisObj = (rec["thisObj"] || {}) as Rec;
       const thisObjId = typeof thisObj["id"] === "string" ? thisObj["id"] : "";
+      const senderCallId = typeof rec["origin_call_id"] === "number" ? rec["origin_call_id"] : 0;
 
       const excVal = rec["exception"];
       const hasExc = !!(
@@ -1150,7 +1278,8 @@ tool(
           outcome: "send_attempt_failed",
           channel,
           pid,
-          origin_call_id: rec["origin_call_id"] ?? 0,
+          origin_call_id: senderCallId,
+          sender_call_id: senderCallId,
           from_context: {
             pid,
             context_id: rec["context_id"] ?? 0,
@@ -1160,6 +1289,7 @@ tool(
           target_origin: targetOrigin,
           args_count: callArgs.length,
           exception: typeof excVal === "string" ? excVal : String(rec["exception_name"] || "Error"),
+          ...(rec["exception_detail"] ? { exception_detail: rec["exception_detail"] } : {}),
         });
         return;
       }
@@ -1172,7 +1302,8 @@ tool(
         channel,
         ...(thisObjId ? { target_object_id: thisObjId } : {}),
         pid,
-        origin_call_id: rec["origin_call_id"] ?? 0,
+        origin_call_id: senderCallId,
+        sender_call_id: senderCallId,
         from_context: {
           pid,
           context_id: rec["context_id"] ?? 0,
@@ -1182,6 +1313,7 @@ tool(
         },
         target_origin: targetOrigin,
         data_type: dataType,
+        payload_type: dataType,
         data_preview: truncateText(typeof payload === "string" ? payload : JSON.stringify(payload), 140),
         match_status: "unmatched",
       });
@@ -1228,6 +1360,8 @@ tool(
         origin: originOfUrl(info.execution_context_url),
         ...(info.execution_realm_id ? { execution_realm_id: info.execution_realm_id } : {}),
       };
+      const recvCallId = typeof rec["origin_call_id"] === "number" ? rec["origin_call_id"] : 0;
+      const recvTaskId = eventId || `task-${pid}-${seq}`;
       const delivery: Rec = {
         ts,
         seq,
@@ -1235,7 +1369,9 @@ tool(
         direction: "receive",
         event_kind: rec["kind"] || rec["type"],
         pid,
-        origin_call_id: rec["origin_call_id"] ?? 0,
+        origin_call_id: recvCallId,
+        receiver_call_id: recvCallId,
+        receiver_task_id: recvTaskId,
         target_interface: targetInterface,
         listener_realm: listenerRealm,
         to_context: {
@@ -1336,11 +1472,15 @@ tool(
     snd["to_context"] = best.del["to_context"];
     snd["matched_delivery_id"] = best.del["delivery_id"];
     snd["matched_receive_seq"] = best.del["seq"];
+    snd["receiver_task_id"] = best.del["receiver_task_id"];
+    snd["receiver_call_id"] = best.del["receiver_call_id"];
     snd["delivery_latency_ms"] = best.delta;
     snd["correlation"] = {
       basis: "channel_realm_time",
       confidence: "inferred",
     };
+    best.del["sender_call_id"] = snd["sender_call_id"];
+    best.del["matched_send_seq"] = snd["seq"];
   }
 
   const combined = [...sends, ...deliveriesList].sort(
@@ -1505,6 +1645,478 @@ tool(
   }, { traceRoot: s.trace_root, toolName: "snapshot_scripts" });
 });
 
+// ============================================================================
+// 1.1 / 1.2: get_blob — Read full binary blobs referenced by bufferSummary.full_ref
+// ============================================================================
+function decodeFloat16JS(h: number): number {
+  const sign = (h >> 15) & 0x1;
+  const exp = (h >> 10) & 0x1f;
+  const mant = h & 0x3ff;
+  let val: number;
+  if (exp === 0) val = mant * Math.pow(2, -24);
+  else if (exp === 31) val = mant === 0 ? Infinity : NaN;
+  else val = (mant | 0x400) * Math.pow(2, exp - 25);
+  return sign ? -val : val;
+}
+
+function readTypedSlice(
+  buf: Buffer,
+  dtype: string,
+  offset: number,
+  limit: number,
+): { elemSize: number; totalElements: number; values: Array<number | string | null>; stats: Rec } {
+  const dt = dtype.toLowerCase();
+  const elemSize =
+    dt === "int8" || dt === "uint8" || dt === "uint8clamped" ? 1 :
+    dt === "int16" || dt === "uint16" || dt === "float16" ? 2 :
+    dt === "int32" || dt === "uint32" || dt === "float32" ? 4 :
+    dt === "float64" || dt === "bigint64" || dt === "biguint64" ? 8 : 1;
+  const totalElements = Math.floor(buf.length / elemSize);
+  const readOne = (idx: number): number | string | null => {
+    const off = idx * elemSize;
+    switch (dt) {
+      case "int8": return buf.readInt8(off);
+      case "uint16": return buf.readUInt16LE(off);
+      case "int16": return buf.readInt16LE(off);
+      case "float16": {
+        const v = decodeFloat16JS(buf.readUInt16LE(off));
+        return Number.isFinite(v) ? v : null;
+      }
+      case "uint32": return buf.readUInt32LE(off);
+      case "int32": return buf.readInt32LE(off);
+      case "float32": {
+        const v = buf.readFloatLE(off);
+        return Number.isFinite(v) ? v : null;
+      }
+      case "float64": {
+        const v = buf.readDoubleLE(off);
+        return Number.isFinite(v) ? v : null;
+      }
+      case "bigint64": return `${buf.readBigInt64LE(off)}n`;
+      case "biguint64": return `${buf.readBigUInt64LE(off)}n`;
+      default: return buf.readUInt8(off);
+    }
+  };
+
+  let minV: number | null = null;
+  let maxV: number | null = null;
+  let nonZero = 0;
+  const statsCap = Math.min(totalElements, 262144);
+  for (let i = 0; i < statsCap; i++) {
+    const v = readOne(i);
+    if (typeof v === "number") {
+      if (minV === null || v < minV) minV = v;
+      if (maxV === null || v > maxV) maxV = v;
+      if (v !== 0) nonZero += 1;
+    } else if (v !== null && v !== "0n") {
+      nonZero += 1;
+    }
+  }
+
+  const start = Math.max(0, Math.min(offset, totalElements));
+  const end = Math.min(totalElements, start + Math.max(1, Math.min(limit, 4096)));
+  const values: Array<number | string | null> = [];
+  for (let i = start; i < end; i++) values.push(readOne(i));
+
+  return {
+    elemSize,
+    totalElements,
+    values,
+    stats: { min: minV, max: maxV, nonZero, scanned: statsCap },
+  };
+}
+
+tool(
+  "get_blob",
+  "Read a full binary blob dumped by Chromium under <trace_root>/blobs/ (referenced by " +
+  "bufferSummary.full_ref for Canvas ImageData pixels, AudioBuffer Float32 samples, " +
+  "SubtleCrypto ArrayBuffers, etc.). Supports format='summary'|'typed'|'hex'|'base64' " +
+  "with dtype decoding (including IEEE-754 float16, float32, uint8clamped) and pagination.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      full_ref: { type: "string", description: "relative blob path from bufferSummary.full_ref, e.g. 'blobs/ef09a67aa97e4908_9216.bin'" },
+      format: { type: "string", enum: ["summary", "typed", "hex", "base64"], default: "summary" },
+      dtype: {
+        type: "string",
+        enum: ["uint8", "uint8clamped", "int8", "uint16", "int16", "float16", "uint32", "int32", "float32", "float64", "bigint64", "biguint64"],
+        default: "uint8",
+      },
+      offset: { type: "integer", default: 0, description: "element offset (for format='typed') or byte offset (for hex/base64)" },
+      limit: { type: "integer", default: 256, description: "max elements (up to 4096 for typed) or bytes (up to 65536 for hex/base64)" },
+    },
+    required: ["full_ref"],
+  },
+)(function getBlob(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const ref = String(args["full_ref"] || "").trim();
+  if (!ref) throw new ToolError("get_blob requires full_ref (e.g. 'blobs/<sha>_<len>.bin')");
+  const blobsRoot = path.resolve(s.trace_root, "blobs");
+  const cleanRel = ref.startsWith("blobs/") ? ref.slice(6) : ref;
+  const resolved = path.resolve(blobsRoot, cleanRel);
+  if (!resolved.startsWith(blobsRoot + path.sep)) {
+    throw new ToolError(`invalid full_ref outside blobs/: ${ref}`);
+  }
+  if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+    throw new ToolError(`blob not found: ${ref}`);
+  }
+  const buf = fs.readFileSync(resolved);
+  const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  const fmt = String(args["format"] || "summary");
+  const dtype = String(args["dtype"] || "uint8");
+  const offset = Math.max(0, Number(args["offset"] || 0));
+
+  if (fmt === "summary") {
+    const limit = Math.min(Math.max(Number(args["limit"] || 64), 1), 512);
+    const ts = readTypedSlice(buf, dtype, offset, limit);
+    return makeResult({
+      session_id: s.session_id,
+      full_ref: `blobs/${path.basename(resolved)}`,
+      path: resolved,
+      byteLength: buf.length,
+      sha256,
+      dtype,
+      total_elements: ts.totalElements,
+      stats: ts.stats,
+      head: ts.values,
+      truncated: ts.totalElements > ts.values.length,
+    }, { traceRoot: s.trace_root, toolName: "get_blob" });
+  }
+  if (fmt === "typed") {
+    const limit = Math.min(Math.max(Number(args["limit"] || 256), 1), 4096);
+    const ts = readTypedSlice(buf, dtype, offset, limit);
+    return makeResult({
+      session_id: s.session_id,
+      full_ref: `blobs/${path.basename(resolved)}`,
+      byteLength: buf.length,
+      sha256,
+      dtype,
+      offset,
+      returned: ts.values.length,
+      total_elements: ts.totalElements,
+      truncated: offset + ts.values.length < ts.totalElements,
+      stats: ts.stats,
+      values: ts.values,
+    }, { traceRoot: s.trace_root, toolName: "get_blob" });
+  }
+  const maxBytes = Math.min(Math.max(Number(args["limit"] || 4096), 1), 65536);
+  const slice = buf.subarray(Math.min(offset, buf.length), Math.min(buf.length, offset + maxBytes));
+  return makeResult({
+    session_id: s.session_id,
+    full_ref: `blobs/${path.basename(resolved)}`,
+    byteLength: buf.length,
+    sha256,
+    format: fmt,
+    offset,
+    returned_bytes: slice.length,
+    truncated: offset + slice.length < buf.length,
+    data: fmt === "base64" ? slice.toString("base64") : slice.toString("hex"),
+  }, { traceRoot: s.trace_root, toolName: "get_blob" });
+});
+
+// ============================================================================
+// 2.2: get_canvas_sequences — Group Canvas 2D, WebGL/WebGL2, and WebAudio op sequences by read-back
+// ============================================================================
+tool(
+  "get_canvas_sequences",
+  "Group stateful rendering/synthesis operations (Canvas 2D, WebGL/WebGL2, and WebAudio) " +
+  "per context object_id into deterministic draw_sequence_id buckets ending at each " +
+  "read-back (getImageData/toDataURL/toBlob, readPixels, startRendering/getChannelData/" +
+  "copyFromChannel/getFloatFrequencyData/getByteTimeDomainData). Pass draw_sequence_id " +
+  "(or include_ops=true) to retrieve the exact ordered commands & state setters for replay.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      pid: { type: "integer" },
+      kind: {
+        type: "string",
+        enum: ["all", "canvas2d", "webgl", "webaudio"],
+        default: "all",
+        description: "filter sequence domain (default 'all': Canvas 2D + WebGL/WebGL2 + WebAudio)",
+      },
+      draw_sequence_id: { type: "string", description: "fetch full op list for a single draw_sequence_id" },
+      include_ops: { type: "boolean", default: false, description: "include full op arrays for all returned sequences" },
+      limit: { type: "integer", default: 50 },
+    },
+  },
+)(function getCanvasSequences(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const runPath = path.join(s.trace_root, "run.jsonl");
+  if (!fs.existsSync(runPath)) {
+    throw new ToolError(`run.jsonl not found under ${s.trace_root}`);
+  }
+  const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const wantKind = String(args["kind"] || "all");
+  const wantSeqId = args["draw_sequence_id"] ? String(args["draw_sequence_id"]).trim() : null;
+  const includeOps = !!args["include_ops"] || !!wantSeqId;
+  const limit = clampLimit(args["limit"] ?? 50);
+  const ctxReg = loadContextRegistry(s.trace_root);
+
+  const CANVAS_2D = new Set(["CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"]);
+  const WEBGL_IFACES = new Set(["WebGLRenderingContext", "WebGL2RenderingContext"]);
+  const AUDIO_IFACES = new Set([
+    "OfflineAudioContext", "AudioContext", "BaseAudioContext",
+    "AudioBuffer", "AnalyserNode", "OscillatorNode", "DynamicsCompressorNode", "AudioParam",
+  ]);
+  const CANVAS_READ_OPS = new Set(["getImageData", "toDataURL", "toBlob", "convertToBlob"]);
+  const WEBGL_READ_OPS = new Set(["readPixels", "toDataURL", "toBlob", "convertToBlob"]);
+  const AUDIO_READ_OPS = new Set([
+    "startRendering", "getChannelData", "copyFromChannel",
+    "getFloatFrequencyData", "getByteFrequencyData",
+    "getFloatTimeDomainData", "getByteTimeDomainData",
+  ]);
+
+  interface PendingCtx {
+    seqIdx: number;
+    domain: "canvas2d" | "webgl" | "webaudio";
+    ops: Rec[];
+    state: Record<string, unknown>;
+  }
+  const pending = new Map<string, PendingCtx>();
+  const sequences: Rec[] = [];
+
+  streamLines(runPath, (line) => {
+    if (!line.includes("Canvas") && !line.includes("WebGL") && !line.includes("Audio") && !line.includes("Analyser") && !line.includes("Oscillator") && !line.includes("Compressor")) {
+      return;
+    }
+    let rec: Rec;
+    try { rec = JSON.parse(line) as Rec; } catch { return; }
+    const iface = String(rec["interface"] || "");
+    let domain: "canvas2d" | "webgl" | "webaudio" | null = null;
+    if (CANVAS_2D.has(iface) || iface === "HTMLCanvasElement" || iface === "OffscreenCanvas") domain = "canvas2d";
+    else if (WEBGL_IFACES.has(iface)) domain = "webgl";
+    else if (AUDIO_IFACES.has(iface)) domain = "webaudio";
+    if (!domain) return;
+    if (wantKind !== "all" && domain !== wantKind) return;
+
+    const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+    if (wantPid !== null && pid !== wantPid) return;
+    const thisObj = rec["thisObj"] as Rec | undefined;
+    const objId = thisObj && typeof thisObj["id"] === "string" ? thisObj["id"] : "";
+    if (!objId) return;
+
+    const ckey = `${pid}:${domain}:${objId}`;
+    let pc = pending.get(ckey);
+    if (!pc) {
+      pc = { seqIdx: 0, domain, ops: [], state: {} };
+      pending.set(ckey, pc);
+    }
+    const member = String(rec["member"] || "");
+    const isRead =
+      (domain === "canvas2d" && CANVAS_READ_OPS.has(member)) ||
+      (domain === "webgl" && WEBGL_READ_OPS.has(member)) ||
+      (domain === "webaudio" && AUDIO_READ_OPS.has(member));
+
+    if (isRead) {
+      pc.seqIdx += 1;
+      const drawSeqId = domain === "canvas2d"
+        ? `${pid}:${objId}:${pc.seqIdx}`
+        : `${pid}:${domain}:${objId}:${pc.seqIdx}`;
+      const info = ctxReg.inferForRecord(rec);
+      const entry: Rec = {
+        draw_sequence_id: drawSeqId,
+        kind: domain,
+        pid,
+        canvas_object_id: objId,
+        context_object_id: objId,
+        interface: iface,
+        realm_kind: info.realm_kind,
+        execution_context_url: info.execution_context_url,
+        read_seq: rec["seq"],
+        read_ts: rec["ts"],
+        read_method: member,
+        read_args: rec["args"],
+        ...(rec["arg_types"] !== undefined ? { read_arg_types: rec["arg_types"] } : {}),
+        ops_since_last_read: pc.ops.length,
+        context_state: { ...pc.state },
+        ...(rec["value"] !== undefined ? { read_value: rec["value"] } : {}),
+        ...(rec["value_type"] !== undefined ? { read_value_type: rec["value_type"] } : {}),
+        ...(rec["bufferSummary"] !== undefined ? { bufferSummary: rec["bufferSummary"] } : {}),
+        ...(rec["argBuffers"] !== undefined ? { argBuffers: rec["argBuffers"] } : {}),
+      };
+      if (includeOps) {
+        entry["ops"] = pc.ops;
+      }
+      if (!wantSeqId || drawSeqId === wantSeqId) {
+        sequences.push(entry);
+      }
+      pc.ops = [];
+    } else if ((CANVAS_2D.has(iface) || WEBGL_IFACES.has(iface) || AUDIO_IFACES.has(iface)) && !member.startsWith("get ")) {
+      if (member.startsWith("set ")) {
+        pc.state[member.slice(4)] = rec["value"];
+      }
+      pc.ops.push({
+        seq: rec["seq"],
+        type: rec["type"],
+        interface: iface,
+        member,
+        ...(rec["args"] !== undefined ? { args: rec["args"] } : {}),
+        ...(rec["arg_types"] !== undefined ? { arg_types: rec["arg_types"] } : {}),
+        ...(rec["type"] === "set" ? { value: rec["value"], value_type: rec["value_type"] } : {}),
+      });
+    }
+  });
+
+  const page = sequences.slice(0, limit);
+  return makeResult({
+    session_id: s.session_id,
+    kind: wantKind,
+    total_sequences: sequences.length,
+    returned: page.length,
+    truncated: sequences.length > page.length,
+    sequences: page,
+  }, { traceRoot: s.trace_root, toolName: "get_canvas_sequences" });
+});
+
+// ============================================================================
+// 4.1: get_decision_probe — Host reads immediately preceding a target call/postMessage
+// ============================================================================
+tool(
+  "get_decision_probe",
+  "Summarize the preceding N host API reads in the same realm (and optionally its spawned " +
+  "Workers) leading up to a target seq or decision event (e.g. Window.postMessage matching " +
+  "'interactiveBegin' or 'complete'). Answers 'what host values did the script read right " +
+  "before making this branch decision?'.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      target_seq: { type: "integer", description: "explicit domtrace seq of the decision call (optional; if omitted, matches member/text)" },
+      member: { type: "string", default: "postMessage", description: "decision call member to locate when target_seq is omitted" },
+      text: { type: "string", description: "optional substring match inside the decision call (e.g. 'interactiveBegin')" },
+      pid: { type: "integer" },
+      window_size: { type: "integer", default: 80, description: "number of preceding host reads to return (max 300)" },
+      include_workers: { type: "boolean", default: true, description: "also include reads from Workers spawned by the decision realm" },
+    },
+  },
+)(function getDecisionProbe(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const runPath = path.join(s.trace_root, "run.jsonl");
+  if (!fs.existsSync(runPath)) {
+    throw new ToolError(`run.jsonl not found under ${s.trace_root}`);
+  }
+  const wantSeq = args["target_seq"] !== undefined && args["target_seq"] !== null ? Number(args["target_seq"]) : null;
+  const wantMember = args["member"] ? String(args["member"]) : "postMessage";
+  const wantText = args["text"] ? String(args["text"]) : null;
+  const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const windowSize = Math.min(Math.max(Number(args["window_size"] || 80), 1), 300);
+  const includeWorkers = args["include_workers"] !== undefined ? !!args["include_workers"] : true;
+  const ctxReg = loadContextRegistry(s.trace_root);
+
+  // Pass 1: find the target decision record
+  let targetRec: Rec | null = null;
+  streamLines(runPath, (line) => {
+    let rec: Rec;
+    try { rec = JSON.parse(line) as Rec; } catch { return; }
+    const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+    if (wantPid !== null && pid !== wantPid) return;
+    if (wantSeq !== null) {
+      if (rec["seq"] === wantSeq) {
+        targetRec = rec;
+        return false;
+      }
+      return;
+    }
+    if (rec["member"] !== wantMember) return;
+    if (wantText && !line.includes(wantText)) return;
+    targetRec = rec;
+    return false;
+  });
+
+  if (!targetRec) {
+    throw new ToolError(
+      wantSeq !== null
+        ? `target_seq ${wantSeq} not found in run.jsonl`
+        : `no record matching member='${wantMember}'${wantText ? ` text='${wantText}'` : ""} in run.jsonl`,
+    );
+  }
+
+  const tRec = targetRec as Rec;
+  const tSeq = typeof tRec["seq"] === "number" ? tRec["seq"] : 0;
+  const tTs = typeof tRec["ts"] === "number" ? tRec["ts"] : 0;
+  const tPid = typeof tRec["pid"] === "number" ? tRec["pid"] : 0;
+  const tInfo = ctxReg.inferForRecord(tRec);
+  const tRealmId = tInfo.execution_realm_id || `${tPid}:${tRec["context_id"] || 0}`;
+
+  const allowedRealms = new Set<string>([tRealmId]);
+  if (includeWorkers) {
+    for (const wi of ctxReg.workersCreatedBy(tRealmId)) {
+      if (wi.execution_realm_id) allowedRealms.add(wi.execution_realm_id);
+    }
+  }
+
+  // Pass 2: collect sliding window of preceding host reads in allowedRealms
+  const ring: Rec[] = [];
+  const byInterface = new Map<string, number>();
+
+  streamLines(runPath, (line) => {
+    let rec: Rec;
+    try { rec = JSON.parse(line) as Rec; } catch { return; }
+    const seq = typeof rec["seq"] === "number" ? rec["seq"] : 0;
+    if (seq >= tSeq) return false;
+    const rtype = String(rec["type"] || "");
+    if (!rtype || rtype === "trace_init" || rtype === "context_init") return;
+    const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+    const info = ctxReg.inferForRecord(rec);
+    const rid = info.execution_realm_id || `${pid}:${rec["context_id"] || 0}`;
+    if (!allowedRealms.has(rid)) return;
+
+    const entry: Rec = {
+      seq,
+      ts: rec["ts"],
+      pid,
+      realm_id: rid,
+      realm_kind: info.realm_kind,
+      type: rtype,
+      interface: rec["interface"],
+      member: rec["member"],
+      origin_call_id: rec["origin_call_id"] ?? 0,
+      ...(rec["value"] !== undefined ? { value: typeof rec["value"] === "string" ? truncateText(rec["value"], 160) : rec["value"] } : {}),
+      ...(rec["value_type"] !== undefined ? { value_type: rec["value_type"] } : {}),
+      ...(rec["args"] !== undefined ? { args: rec["args"] } : {}),
+      ...(rec["arg_types"] !== undefined ? { arg_types: rec["arg_types"] } : {}),
+      ...(rec["bufferSummary"] !== undefined ? { bufferSummary: rec["bufferSummary"] } : {}),
+      ...(rec["rejected_reason"] !== undefined ? { rejected_reason: rec["rejected_reason"] } : {}),
+      ...(rec["exception_detail"] !== undefined ? { exception_detail: rec["exception_detail"] } : {}),
+    };
+    ring.push(entry);
+    if (ring.length > windowSize) ring.shift();
+  });
+
+  for (const r of ring) {
+    const k = `${String(r["interface"] || "")}.${String(r["member"] || "")}`;
+    byInterface.set(k, (byInterface.get(k) || 0) + 1);
+  }
+  const topApis = [...byInterface.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 30)
+    .map(([api, count]) => ({ api, count }));
+
+  return makeResult({
+    session_id: s.session_id,
+    decision: {
+      seq: tSeq,
+      ts: tTs,
+      pid: tPid,
+      realm_id: tRealmId,
+      realm_kind: tInfo.realm_kind,
+      execution_context_url: tInfo.execution_context_url,
+      interface: tRec["interface"],
+      member: tRec["member"],
+      origin_call_id: tRec["origin_call_id"] ?? 0,
+      args: tRec["args"],
+      arg_types: tRec["arg_types"],
+    },
+    included_realms: [...allowedRealms],
+    window_size: windowSize,
+    returned: ring.length,
+    top_preceding_apis: topApis,
+    preceding_reads: ring,
+  }, { traceRoot: s.trace_root, toolName: "get_decision_probe" });
+});
+
 export const getApiFootprint = TOOLS.get("get_api_footprint")!.handler;
 export const listScripts = TOOLS.get("list_scripts")!.handler;
 export const getRoots = TOOLS.get("get_roots")!.handler;
@@ -1513,3 +2125,6 @@ export const getExceptions = TOOLS.get("get_exceptions")!.handler;
 export const diffSessions = TOOLS.get("diff_sessions")!.handler;
 export const getMessages = TOOLS.get("get_messages")!.handler;
 export const snapshotScripts = TOOLS.get("snapshot_scripts")!.handler;
+export const getBlob = TOOLS.get("get_blob")!.handler;
+export const getCanvasSequences = TOOLS.get("get_canvas_sequences")!.handler;
+export const getDecisionProbe = TOOLS.get("get_decision_probe")!.handler;

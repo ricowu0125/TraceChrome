@@ -55,6 +55,7 @@ export interface BlobRecord {
 }
 
 export interface WorkerInstance {
+  worker_instance_id: string;
   object_id: string;
   pid: number;
   script_url: string;
@@ -64,6 +65,7 @@ export interface WorkerInstance {
   terminated_seq: number | null;
   terminated_ts: number | null;
   creator_context_id: number;
+  creator_realm_id: string;
   creator_call_id: number;
   creator_realm_kind: RealmKind;
   creator_context_url: string;
@@ -265,6 +267,9 @@ export class ContextRegistry {
       if (creator) {
         wi.creator_realm_kind = creator.realm_kind;
         wi.creator_context_url = creator.execution_context_url;
+        wi.creator_realm_id = creator.realm_id;
+      } else if (wi.creator_context_id > 0) {
+        wi.creator_realm_id = `${wi.pid}:${wi.creator_context_id}`;
       }
       // Match to worker realm in same pid (or same origin if cross-pid) by URL
       const match = workerRealms.find((r) => {
@@ -332,6 +337,18 @@ export class ContextRegistry {
       if (c) return c;
     }
     return this.primaryHostByPid.get(workerRealm.pid) || null;
+  }
+
+  /** 2.1: Return all WorkerInstances created by a given realm_id (e.g. "pid:context_id"). */
+  workersCreatedBy(realmId: string): WorkerInstance[] {
+    if (!realmId) return [];
+    return this.workerInstances.filter((w) => w.creator_realm_id === realmId);
+  }
+
+  /** 2.1: Return the WorkerInstance associated with a worker's execution_realm_id. */
+  workerInstanceForRealm(realmId: string): WorkerInstance | null {
+    if (!realmId) return null;
+    return this.workerInstances.find((w) => w.execution_realm_id === realmId) || null;
   }
 
   /**
@@ -745,8 +762,12 @@ export function loadContextRegistry(traceRoot: string): ContextRegistry {
       if (member === "createObjectURL" && typeof rec["value"] === "string" && rec["value"].startsWith("blob:")) {
         const blobUrl = rec["value"];
         let blobObjId = "";
+        const argObjs = Array.isArray(rec["argObjs"]) ? rec["argObjs"] : [];
+        if (argObjs[0] && typeof argObjs[0] === "object" && typeof (argObjs[0] as Rec)["id"] === "string") {
+          blobObjId = String((argObjs[0] as Rec)["id"]);
+        }
         const args = Array.isArray(rec["args"]) ? rec["args"] : [];
-        if (args[0] && typeof args[0] === "object" && typeof (args[0] as Rec)["id"] === "string") {
+        if (!blobObjId && args[0] && typeof args[0] === "object" && typeof (args[0] as Rec)["id"] === "string") {
           blobObjId = String((args[0] as Rec)["id"]);
         }
         // Fallback: match most recent Blob created in same (pid, context_id) if args[0] is string summary "[Object Blob]"
@@ -774,7 +795,7 @@ export function loadContextRegistry(traceRoot: string): ContextRegistry {
         });
       }
 
-      // 9.1: new Worker(scriptUrl)
+      // 9.1 / 2.1: new Worker(scriptUrl) with distinct worker_instance_id even for shared blob URLs
       if (rtype === "construct" && iface === "Worker") {
         const valObj = rec["valueObj"] as Rec | undefined;
         const objId = valObj && typeof valObj["id"] === "string" ? valObj["id"] : `worker_seq_${seq}`;
@@ -782,6 +803,7 @@ export function loadContextRegistry(traceRoot: string): ContextRegistry {
         const scriptUrl = typeof args[0] === "string" ? args[0] : "";
         const blobRec = scriptUrl.startsWith("blob:") ? reg.blobsByUrl.get(scriptUrl) : undefined;
         const wi: WorkerInstance = {
+          worker_instance_id: `worker:${pid}:${objId}:${reg.workerInstances.length}`,
           object_id: objId,
           pid,
           script_url: scriptUrl,
@@ -791,6 +813,7 @@ export function loadContextRegistry(traceRoot: string): ContextRegistry {
           terminated_seq: null,
           terminated_ts: null,
           creator_context_id: cid,
+          creator_realm_id: cid > 0 ? `${pid}:${cid}` : "",
           creator_call_id: oci,
           creator_realm_kind: "window",
           creator_context_url: "",

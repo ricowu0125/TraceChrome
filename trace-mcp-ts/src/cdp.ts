@@ -191,6 +191,12 @@ export class CdpClient extends EventEmitter {
   }
 
   // ---- Page ------------------------------------------------------------
+  async addScriptToEvaluateOnNewDocument(source: string, timeoutMs = 10000): Promise<Rec> {
+    /** 4.1: Page.addScriptToEvaluateOnNewDocument —— 需先 Page.enable 确保导航前执行。 */
+    await this.pageCall("Page.enable", {}, timeoutMs);
+    return await this.pageCall("Page.addScriptToEvaluateOnNewDocument", { source }, timeoutMs);
+  }
+
   async navigate(url: string, timeoutMs = 30000): Promise<Rec> {
     /** Page.navigate（page session）+ 等 Page.loadEventFired。 */
     this.events.push({ method: "__navigate_start__" });
