@@ -91,16 +91,97 @@ export function compactRecord(
   return out;
 }
 
-// ---------------------------------------------------------------- P0-3: where / fields / max_bytes_per_field
-function getByDotPath(obj: Record<string, any>, dotPath: string): unknown {
-  if (dotPath in obj) return obj[dotPath];
+// ---------------------------------------------------------------- P0-3 & T05: Shared Value Normalization + where / fields / max_bytes_per_field
+export type JsonParseStatus =
+  | "object"
+  | "parsed_json"
+  | "primitive"
+  | "null"
+  | "invalid_json"
+  | "missing";
+
+const JSON_STRING_CANDIDATE_FIELDS = new Set([
+  "value", "oldValue", "newValue", "raw", "return_value", "payload", "args",
+]);
+
+/**
+ * T05: Strict, side-effect-free JSON value normalizer (never executes code).
+ * Parses strings starting with '{' or '[' via JSON.parse; distinguishes
+ * valid JSON, invalid JSON, explicit null, primitive strings, and missing fields.
+ */
+export function parseAllowedJsonValue(raw: unknown): {
+  parsed: unknown;
+  status: JsonParseStatus;
+} {
+  if (raw === undefined) return { parsed: undefined, status: "missing" };
+  if (raw === null) return { parsed: null, status: "null" };
+  if (typeof raw === "object") return { parsed: raw, status: "object" };
+  if (typeof raw !== "string") return { parsed: raw, status: "primitive" };
+
+  const trimmed = raw.trim();
+  if ((trimmed.startsWith("{") && trimmed.endsWith("}")) ||
+      (trimmed.startsWith("[") && trimmed.endsWith("]")) ||
+      trimmed.startsWith("{") || trimmed.startsWith("[")) {
+    try {
+      const val = JSON.parse(trimmed);
+      if (val === null) return { parsed: null, status: "null" };
+      return { parsed: val, status: "parsed_json" };
+    } catch {
+      return { parsed: undefined, status: "invalid_json" };
+    }
+  }
+  return { parsed: raw, status: "primitive" };
+}
+
+export interface DotPathResolution {
+  value: unknown;
+  status: "ok" | "null" | "missing" | "invalid_json";
+}
+
+/**
+ * T05: Unified dot-path resolver shared across raw, aggregate (group_by), where, and fields.
+ * Traverses both native objects and JSON-encoded string fields (e.g. MessageEvent.data `value.event`).
+ */
+export function resolveDotPath(obj: Record<string, any>, dotPath: string): DotPathResolution {
+  if (dotPath in obj) {
+    const v = obj[dotPath];
+    if (v === undefined) return { value: undefined, status: "missing" };
+    if (v === null) return { value: null, status: "null" };
+    return { value: v, status: "ok" };
+  }
   const parts = dotPath.split(".");
   let cur: any = obj;
-  for (const p of parts) {
-    if (cur === null || cur === undefined || typeof cur !== "object") return undefined;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    if (cur === null) return { value: null, status: i === parts.length ? "null" : "missing" };
+    if (cur === undefined) return { value: undefined, status: "missing" };
+    if (typeof cur === "string") {
+      // Only parse when traversing deeper into an allowed JSON-carrying field
+      const prevKey = i > 0 ? parts[i - 1] : "";
+      if (JSON_STRING_CANDIDATE_FIELDS.has(prevKey) || i === 1) {
+        const res = parseAllowedJsonValue(cur);
+        if (res.status === "invalid_json") return { value: undefined, status: "invalid_json" };
+        if (res.status === "parsed_json" && res.parsed !== null && typeof res.parsed === "object") {
+          cur = res.parsed;
+        } else {
+          return { value: undefined, status: "missing" };
+        }
+      } else {
+        return { value: undefined, status: "missing" };
+      }
+    }
+    if (typeof cur !== "object" || cur === null) return { value: undefined, status: "missing" };
+    if (!(p in cur)) return { value: undefined, status: "missing" };
     cur = cur[p];
   }
-  return cur;
+  if (cur === undefined) return { value: undefined, status: "missing" };
+  if (cur === null) return { value: null, status: "null" };
+  return { value: cur, status: "ok" };
+}
+
+function getByDotPath(obj: Record<string, any>, dotPath: string): unknown {
+  const r = resolveDotPath(obj, dotPath);
+  return r.status === "ok" || r.status === "null" ? r.value : undefined;
 }
 
 function setByDotPath(target: Record<string, any>, dotPath: string, val: unknown): void {

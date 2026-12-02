@@ -406,6 +406,13 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 ## 五、版本更新记录（Changelog）
 
+### `v0.4.0`（2026-12-02，`trace-mcp-ts` 归属正确性、消息生命周期、脚本溯源与值规范化修复）
+- **T01 Worker HTTP 执行 Realm 精确归属**：通过 `(origin_pid, origin_call_id)` 与线程 `tid` 关联解析真实执行上下文，区分 `realm_kind`（`execution_realm_id` / `execution_context_id`）与 `creator_realm_kind`（如 `worker` 执行 vs `iframe` 创建），避免共享 PID 下误标为 `iframe`。
+- **T02 / T03 / T06 跨 Realm 消息生命周期修复**：`get_messages` 强制通道类型与 `target_origin` 兼容（Worker 消息绝不与 Window 心跳误配对）、按 `eventId` 归并多 listener 为单条 delivery（`listener_count`）、严格区分 `Worker` 句柄对象回调（所属 `window`/`iframe`）与 `WorkerGlobalScope` 回调（`worker`），并将抛异常的 `postMessage` 隔离到 `failed_attempts`（不计入 `total_sends`）；`get_api_footprint` 补充 `attempts`/`succeeded`/`failed`/`sample_exception`。
+- **T04 脚本 `1 → N` 源码溯源**：`list_scripts` 综合解压后 HTTP SHA256、HTML 内联 `<script>` SHA256、Blob Worker 创建调用与各 PID `dict.jsonl` 函数定位，完整关联跨 Window/iframe/Worker 的同 hash 脚本实例，未匹配项显式标注 `provenance_status: "unknown"` 与 `unknown_reason`。
+- **T05 统一 JSON 值规范化层**：`get_records` 的 `raw`、`aggregate`（点路径 `group_by`）、`where` 与 `fields` 共享同一套无副作用 JSON 解析器，严格区分正常值、显式 `null`、`<invalid_json>` 与 `<missing>`。
+- **Worker 生命周期追踪**：`get_summary` 新增 `worker_instances`（`terminated_before_init` / `initialized` / `initialized_and_terminated` + `blob_source`）。
+
 ### `v0.3.0`（2026-12-01，`trace-mcp-ts` MCP 服务全面增强，21 → 29 工具）
 - **新增 8 个高阶聚合与诊断工具**：
   - `get_api_footprint`：服务端按 Realm（`window`/`iframe`/`worker`/`about_blank`）流式聚合宿主 API 调用面（<50KB 覆盖整 125MB `run.jsonl`）。
@@ -714,6 +721,13 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ---
 
 ## 5. Changelog
+
+### `v0.4.0` (2026-12-02, `trace-mcp-ts` Realm Attribution, Message Lifecycle, Script Provenance & Value Normalization)
+- **T01 Accurate Worker HTTP Execution Realm**: Resolves HTTP flow execution realm via `(origin_pid, origin_call_id)` and `tid`, separating `realm_kind` / `execution_context_id` (`worker`) from `creator_realm_kind` (`iframe`) even when iframe and Worker share one renderer PID.
+- **T02 / T03 / T06 Message Lifecycle & Listener Attribution**: `get_messages` enforces strict channel & `target_origin` compatibility (Worker sends never pair with Window heartbeats), deduplicates multi-listener invocations by `eventId` into one delivery (`listener_count`), attributes `Worker`-handle callbacks to the owning `window`/`iframe` realm (vs `WorkerGlobalScope` to `worker`), and separates throwing `postMessage` calls into `failed_attempts` (excluded from `total_sends`); `get_api_footprint` reports `attempts`/`succeeded`/`failed`/`sample_exception`.
+- **T04 `1 → N` Script Artifact Provenance**: `list_scripts` correlates decompressed HTTP bodies, HTML inline `<script>` hashes, Blob Worker creators, and per-PID `dict.jsonl` instances across Window/iframe/Worker, reporting explicit `provenance_status: "unknown"` + `unknown_reason` when unresolved.
+- **T05 Shared JSON Value Normalization**: `raw`, `aggregate` (`group_by` dot paths), `where`, and `fields` share one deterministic, side-effect-free JSON normalizer distinguishing values, explicit `null`, `<invalid_json>`, and `<missing>`.
+- **Worker Lifecycle Tracking**: `get_summary` reports `worker_instances` (`terminated_before_init` / `initialized` / `initialized_and_terminated` with `blob_source`).
 
 ### `v0.3.0` (2026-12-01, `trace-mcp-ts` 21 → 29 Tools)
 - **8 New Aggregation & Diagnostics Tools**:

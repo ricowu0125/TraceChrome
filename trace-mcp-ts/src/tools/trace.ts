@@ -13,6 +13,7 @@ import { Tailer, collectLogFiles, pidFromFilename, globSync } from "../tailer";
 import {
   ToolError, clampLimit, compactRecord, decodeCursor, encodeCursor,
   makeResult, tool, byteLength, TOOLS, applyWhere, projectItems, matchWhere, truncateText,
+  resolveDotPath, parseAllowedJsonValue,
 } from "./common";
 import { getMgr, sessionOf } from "./control";
 
@@ -132,6 +133,7 @@ tool(
   }
   const ctxReg = loadContextRegistry(s.trace_root);
   const realms = ctxReg.realms.slice(0, 40).map((r) => ({
+    realm_id: r.realm_id,
     pid: r.pid,
     context_id: r.context_id,
     realm_kind: r.realm_kind,
@@ -139,11 +141,27 @@ tool(
     frame_url: r.frame_url,
     world: r.world,
   }));
+  const workerInstances = ctxReg.workerInstances.slice(0, 40).map((w) => ({
+    object_id: w.object_id,
+    pid: w.pid,
+    status: w.status,
+    script_url: w.script_url,
+    creator_realm_kind: w.creator_realm_kind,
+    creator_context_url: w.creator_context_url,
+    creator_call_id: w.creator_call_id,
+    constructed_seq: w.constructed_seq,
+    terminated_seq: w.terminated_seq,
+    execution_context_id: w.execution_context_id,
+    execution_realm_id: w.execution_realm_id,
+    execution_context_url: w.execution_context_url,
+    ...(w.blob_source ? { blob_source: w.blob_source } : {}),
+  }));
   return makeResult({
     session_id: s.session_id,
     trace_root: s.trace_root,
     logs,
     ...(realms.length > 0 ? { realms } : {}),
+    ...(workerInstances.length > 0 ? { worker_instances: workerInstances } : {}),
   }, { traceRoot: s.trace_root, toolName: "get_summary" });
 });
 
@@ -282,9 +300,21 @@ tool(
         const keyObj: Rec = {};
         const keyParts: string[] = [];
         for (const f of groupBy) {
-          const v = enriched[f] ?? null;
+          const res = resolveDotPath(enriched, f);
+          let v: unknown;
+          if (res.status === "ok") {
+            v = res.value !== null && typeof res.value === "object"
+              ? JSON.stringify(res.value)
+              : res.value;
+          } else if (res.status === "null") {
+            v = null;
+          } else if (res.status === "invalid_json") {
+            v = "<invalid_json>";
+          } else {
+            v = "<missing>";
+          }
           keyObj[f] = v;
-          keyParts.push(String(v));
+          keyParts.push(`${res.status}:${String(v)}`);
         }
         const kStr = keyParts.join("\x1f");
         let b = buckets.get(kStr);
@@ -542,7 +572,19 @@ tool(
       if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) continue;
       if (where && !matchWhere(enriched, where)) continue;
       const item = mode === "raw"
-        ? enriched
+        ? (() => {
+            const out: Rec = { ...enriched };
+            if (typeof enriched["value"] === "string") {
+              const p = parseAllowedJsonValue(enriched["value"]);
+              if (p.status === "parsed_json") {
+                out["value_parsed"] = p.parsed;
+                out["value_parse_status"] = "parsed_json";
+              } else if (p.status === "invalid_json") {
+                out["value_parse_status"] = "invalid_json";
+              }
+            }
+            return out;
+          })()
         : compactRecord(enriched, relPath(p, s.trace_root), off);
       matched.push(item);
       if (matched.length <= limit) {

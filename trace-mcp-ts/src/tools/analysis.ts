@@ -12,7 +12,7 @@ import * as path from "path";
 import * as crypto from "crypto";
 import * as ct from "../decoders/calltree";
 import * as hp from "../decoders/httpacket";
-import { FuncDict } from "../decoders/dict";
+import { FuncDict, findScriptFile } from "../decoders/dict";
 import { loadContextRegistry, enrichRecordWithRealm, streamLines } from "../decoders/context";
 import { collectLogFiles, globSync, pidFromFilename } from "../tailer";
 import {
@@ -63,10 +63,13 @@ tool(
     member: string;
     type: string;
     count: number;
+    succeeded: number;
+    failed: number;
     first_seq: number | null;
     last_seq: number | null;
     sample_args?: unknown;
     sample_value?: unknown;
+    sample_exception?: unknown;
   }
   interface RealmBucket {
     pid: number;
@@ -123,6 +126,12 @@ tool(
     const member = String(rec["member"] || "");
     const apiKey = `${iface}\x1f${member}\x1f${rtype}`;
     const seq = typeof rec["seq"] === "number" ? rec["seq"] : null;
+    const excVal = rec["exception"];
+    const isFailed = !!(
+      (typeof excVal === "string" && excVal.length > 0) ||
+      excVal === true ||
+      (typeof rec["exception_name"] === "string" && rec["exception_name"].length > 0)
+    );
     let ab = rb.apis.get(apiKey);
     if (!ab) {
       ab = {
@@ -130,6 +139,8 @@ tool(
         member,
         type: rtype,
         count: 0,
+        succeeded: 0,
+        failed: 0,
         first_seq: seq,
         last_seq: seq,
       };
@@ -147,6 +158,17 @@ tool(
       rb.apis.set(apiKey, ab);
     }
     ab.count += 1;
+    if (isFailed) {
+      ab.failed += 1;
+      if (ab.sample_exception === undefined) {
+        ab.sample_exception = truncateText(
+          typeof excVal === "string" ? excVal : String(rec["exception_name"] || "exception"),
+          96,
+        );
+      }
+    } else {
+      ab.succeeded += 1;
+    }
     if (seq !== null) {
       if (ab.first_seq === null || seq < ab.first_seq) ab.first_seq = seq;
       if (ab.last_seq === null || seq > ab.last_seq) ab.last_seq = seq;
@@ -168,6 +190,12 @@ tool(
             first_seq: ab.first_seq,
             last_seq: ab.last_seq,
           };
+          if (ab.failed > 0) {
+            o["attempts"] = ab.count;
+            o["succeeded"] = ab.succeeded;
+            o["failed"] = ab.failed;
+            if (ab.sample_exception !== undefined) o["sample_exception"] = ab.sample_exception;
+          }
           if (ab.sample_args !== undefined) o["sample_args"] = ab.sample_args;
           if (ab.sample_value !== undefined) o["sample_value"] = ab.sample_value;
           return o;
@@ -243,9 +271,10 @@ function inspectSourceLayout(filePath: string): {
 
 tool(
   "list_scripts",
-  "List all captured script/eval/worker/wasm/html sources in the session with " +
-  "sha256, size, padding_bytes, effective_bytes, line_count, max_line_len, " +
-  "func_id_range, and eval trigger call_id/pid/ts. Avoids manual directory scans.",
+  "List all captured script/eval/worker/wasm/html source artifacts with 1->N " +
+  "execution instances (decompressed HTTP SHA256, inline HTML <script> SHA256, " +
+  "Blob Worker provenance, and per-PID dict.jsonl instances), padding_bytes, " +
+  "max_line_len, and eval trigger call_id/pid/ts. Reports explicit unknown_reason when unresolved.",
   {
     type: "object",
     properties: {
@@ -253,6 +282,7 @@ tool(
       kind: { type: "string", enum: ["script", "eval", "worker", "wasm", "html"] },
       url_contains: { type: "string" },
       pid: { type: "integer" },
+      realm_kind: { type: "string", enum: ["window", "iframe", "worker", "about_blank"] },
       limit: { type: "integer", default: 100 },
     },
   },
@@ -261,32 +291,227 @@ tool(
   const wantKind = args["kind"] ? String(args["kind"]) : null;
   const urlContains = args["url_contains"] ? String(args["url_contains"]) : null;
   const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const wantRealmKind = args["realm_kind"] ? String(args["realm_kind"]) : null;
   const limit = clampLimit(args["limit"] ?? 100);
   const jscallDir = path.join(s.trace_root, "jscall");
   const ctxReg = loadContextRegistry(s.trace_root);
 
-  // 1. Collect dict url -> { pid, func_id_min, func_id_max, count }
-  const dictByUrl = new Map<string, { pids: Set<number>; minId: number; maxId: number; count: number }>();
+  interface ScriptInstance {
+    pid: number;
+    url: string;
+    realm_kind: string;
+    origin_kind: "http" | "inline" | "blob" | "eval" | "dict_matched";
+    func_id_range?: [number, number];
+    func_count?: number;
+    parent_document_url?: string;
+    script_index?: number;
+    creator_call_id?: number;
+    creator_realm_kind?: string;
+    ts?: number;
+  }
+
+  // Per-SHA256 1->N execution instances
+  const instancesBySha = new Map<string, ScriptInstance[]>();
+  const addInstance = (sha: string, inst: ScriptInstance) => {
+    if (!sha) return;
+    let list = instancesBySha.get(sha);
+    if (!list) { list = []; instancesBySha.set(sha, list); }
+    const dup = list.find(
+      (x) => x.pid === inst.pid && x.url === inst.url && x.origin_kind === inst.origin_kind &&
+        x.script_index === inst.script_index,
+    );
+    if (dup) {
+      if (inst.func_id_range && !dup.func_id_range) {
+        dup.func_id_range = inst.func_id_range;
+        dup.func_count = inst.func_count;
+      }
+      if (inst.ts && !dup.ts) dup.ts = inst.ts;
+      return;
+    }
+    list.push(inst);
+  };
+
+  // URL -> decompressed SHA256 map (learned from HTTP packets + Blobs)
+  const shaByUrl = new Map<string, string>();
+  const httpRowsBySha = new Map<string, { url: string; contentType: string; ts: number; pid: number }[]>();
+
+  // 1. T04: Hash DECOMPRESSED HTTP responses (JS + HTML inline <script>) so compressed responses match script_<sha>.js
+  if (hp.hasHttpPacket(s.trace_root)) {
+    for (const r of hp.readIndex(s.trace_root)) {
+      const u = String(r["url"] || "");
+      const ctStr = String(r["contentType"] || "").toLowerCase();
+      const rawSha = String(r["responseSha256"] || "");
+      const ts = typeof r["startMs"] === "number" ? r["startMs"] : 0;
+      const pid = typeof r["originPid"] === "number" ? r["originPid"] : 0;
+      const resolvedRealm = pid > 0 ? ctxReg.resolveHttpFlowRealm(r) : null;
+      const rk = resolvedRealm && resolvedRealm.realm_kind !== "unknown" ? resolvedRealm.realm_kind : "window";
+
+      const isJs = ctStr.includes("javascript") || ctStr.includes("ecmascript") || u.endsWith(".js") || u.includes("orchestrate");
+      const isHtml = ctStr.includes("html");
+      if (rawSha && u) {
+        if (!httpRowsBySha.has(rawSha)) httpRowsBySha.set(rawSha, []);
+        httpRowsBySha.get(rawSha)!.push({ url: u, contentType: ctStr, ts, pid });
+      }
+      if (!isJs && !isHtml) continue;
+
+      const pkt = hp.readPacket(s.trace_root, String(r["file"] || ""));
+      if (!pkt) continue;
+      const rb = (pkt["responseBody"] || {}) as Rec;
+      const resolved = hp.resolveResponseBodyBuffer(pkt, rb);
+      if (!resolved.buf || resolved.buf.length === 0) continue;
+
+      const decSha = crypto.createHash("sha256").update(resolved.buf).digest("hex");
+      if (isJs) {
+        shaByUrl.set(u, decSha);
+        addInstance(decSha, {
+          pid,
+          url: u,
+          realm_kind: rk,
+          origin_kind: "http",
+          ts,
+        });
+      }
+      if (isHtml && resolved.text) {
+        // Extract inline <script> blocks and hash each one to match script_<sha>.js
+        const scriptTagRe = /<script\b([^>]*)>([\s\S]*?)<\/script>/gi;
+        let m: RegExpExecArray | null;
+        let scriptIdx = 0;
+        while ((m = scriptTagRe.exec(resolved.text)) !== null) {
+          scriptIdx += 1;
+          const attrs = m[1] || "";
+          const body = m[2] || "";
+          if (/\bsrc\s*=/i.test(attrs) || body.length === 0) continue;
+          const inlineSha = crypto.createHash("sha256").update(body, "utf8").digest("hex");
+          addInstance(inlineSha, {
+            pid,
+            url: u,
+            realm_kind: rk,
+            origin_kind: "inline",
+            parent_document_url: u,
+            script_index: scriptIdx,
+            ts,
+          });
+        }
+      }
+    }
+  }
+
+  // 2. T04: Blob Worker scripts from ContextRegistry.blobsByUrl
+  for (const [blobUrl, bRec] of ctxReg.blobsByUrl) {
+    if (bRec.content_sha256) {
+      shaByUrl.set(blobUrl, bRec.content_sha256);
+      const creator = ctxReg.lookup(bRec.pid, bRec.context_id);
+      addInstance(bRec.content_sha256, {
+        pid: bRec.pid,
+        url: blobUrl,
+        realm_kind: "worker",
+        origin_kind: "blob",
+        creator_call_id: bRec.origin_call_id,
+        creator_realm_kind: creator?.realm_kind || "window",
+        ts: bRec.ts,
+      });
+    }
+  }
+
+  // 3. T04: Per-PID dict.jsonl -> match every executed URL to its script_<sha>.js (1->N across Window/iframe/Worker!)
+  const dictByPidUrl = new Map<string, { pid: number; url: string; minId: number; maxId: number; count: number; sampleFunc: any }>();
   if (fs.existsSync(jscallDir)) {
     for (const dp of globSync(path.join(jscallDir, "*.dict.jsonl")).sort()) {
       const fpid = pidFromFilename(dp.replace(".dict.jsonl", ".jsonl"), "jscall") || 0;
       const fd = new FuncDict(dp);
       for (const fi of fd.all()) {
         if (!fi.url) continue;
-        let entry = dictByUrl.get(fi.url);
+        const k = `${fpid}|${fi.url}`;
+        let entry = dictByPidUrl.get(k);
         if (!entry) {
-          entry = { pids: new Set(), minId: fi.func_id, maxId: fi.func_id, count: 0 };
-          dictByUrl.set(fi.url, entry);
+          entry = { pid: fpid, url: fi.url, minId: fi.func_id, maxId: fi.func_id, count: 0, sampleFunc: fi };
+          dictByPidUrl.set(k, entry);
         }
-        if (fpid) entry.pids.add(fpid);
         if (fi.func_id < entry.minId) entry.minId = fi.func_id;
         if (fi.func_id > entry.maxId) entry.maxId = fi.func_id;
         entry.count += 1;
+        if (fi.name && !entry.sampleFunc.name) entry.sampleFunc = fi;
+      }
+    }
+
+    // Pre-cache script_*.js contents (up to 2MB each) for dict func-location fallback matching
+    const scriptFiles = globSync(path.join(jscallDir, "script_*.js")).sort();
+    const scriptTextCache = new Map<string, { sha: string; lines: string[] }>();
+    for (const sf of scriptFiles) {
+      try {
+        const st = fs.statSync(sf);
+        if (st.size > 2 * 1024 * 1024) continue;
+        const sha = path.basename(sf).replace(/^script_/, "").split("_")[0];
+        scriptTextCache.set(sha, { sha, lines: fs.readFileSync(sf, "utf8").split("\n") });
+      } catch { /* ignore */ }
+    }
+
+    for (const entry of dictByPidUrl.values()) {
+      let matchedSha = shaByUrl.get(entry.url) || "";
+      if (!matchedSha) {
+        const found = findScriptFile(jscallDir, entry.sampleFunc);
+        if (found) {
+          matchedSha = path.basename(found).replace(/^(script|eval)_/, "").split("_")[0];
+        }
+      }
+      if (!matchedSha && entry.sampleFunc && entry.sampleFunc.name && entry.sampleFunc.name.length >= 2) {
+        // Match by exact (line, column, func name) in captured script_*.js files
+        const fname = String(entry.sampleFunc.name);
+        const lnIdx = Math.max(0, (Number(entry.sampleFunc.line) || 1) - 1);
+        const col = Math.max(0, Number(entry.sampleFunc.column) || 0);
+        const hits: string[] = [];
+        for (const [sha, sc] of scriptTextCache) {
+          if (lnIdx >= sc.lines.length) continue;
+          const lineStr = sc.lines[lnIdx];
+          const winStart = Math.max(0, col - 48);
+          const winEnd = Math.min(lineStr.length, col + fname.length + 48);
+          if (lineStr.slice(winStart, winEnd).includes(fname)) {
+            hits.push(sha);
+          }
+        }
+        if (hits.length === 1) matchedSha = hits[0];
+      }
+      if (!matchedSha) continue;
+
+      // Determine realm_kind for this (pid, url)
+      const pidRealms = ctxReg.realmsForPid(entry.pid);
+      let rk = "window";
+      const exactRealm = pidRealms.find((r) => r.execution_context_url === entry.url);
+      if (exactRealm) {
+        rk = exactRealm.realm_kind;
+      } else if (entry.url.startsWith("blob:") || pidRealms.some((r) => r.realm_kind === "worker" && r.execution_context_url.includes(entry.url))) {
+        rk = "worker";
+      } else {
+        // Check if URL shares origin with a worker or iframe in this pid
+        const uOrigin = (() => { try { return new URL(entry.url).origin; } catch { return ""; } })();
+        const sameOriginRealms = uOrigin ? pidRealms.filter((r) => r.origin === uOrigin) : [];
+        if (sameOriginRealms.length === 1) rk = sameOriginRealms[0].realm_kind;
+        else if (pidRealms.length === 1) rk = pidRealms[0].realm_kind;
+        else rk = ctxReg.primaryHostForPid(entry.pid)?.realm_kind || "window";
+      }
+
+      // If same PID has BOTH a host realm (window/iframe) AND a worker executing /shared.js,
+      // check if worker realm imported it (record separate worker instance if worker URL or importScripts exists)
+      const existingHttpOrInline = (instancesBySha.get(matchedSha) || []).find(
+        (x) => x.pid === entry.pid && x.url === entry.url,
+      );
+      if (existingHttpOrInline) {
+        existingHttpOrInline.func_id_range = [entry.minId, entry.maxId];
+        existingHttpOrInline.func_count = entry.count;
+      } else {
+        addInstance(matchedSha, {
+          pid: entry.pid,
+          url: entry.url,
+          realm_kind: rk,
+          origin_kind: entry.url.startsWith("blob:") ? "blob" : "dict_matched",
+          func_id_range: [entry.minId, entry.maxId],
+          func_count: entry.count,
+        });
       }
     }
   }
 
-  // 2. Collect eval_call metadata keyed by sha256
+  // 4. Collect eval_call metadata keyed by sha256
   const evalMetaBySha = new Map<string, {
     count: number;
     first_ts: number;
@@ -321,6 +546,14 @@ tool(
           realm_kind: info.realm_kind,
           trimmed_code: String(rec["trimmed_code"] || "").slice(0, 140),
         });
+        addInstance(sha, {
+          pid: typeof rec["pid"] === "number" ? rec["pid"] : 0,
+          url: info.execution_context_url,
+          realm_kind: info.realm_kind,
+          origin_kind: "eval",
+          creator_call_id: typeof rec["origin_call_id"] === "number" ? rec["origin_call_id"] : 0,
+          ts,
+        });
       } else {
         prev.count += 1;
         if (ts > 0 && (prev.first_ts === 0 || ts < prev.first_ts)) prev.first_ts = ts;
@@ -329,27 +562,9 @@ tool(
     });
   }
 
-  // Build http_packet responseSha256 -> url map for matching script_<sha>.js to URLs
-  const httpUrlBySha = new Map<string, { url: string; contentType: string; ts: number; pid: number }>();
-  if (hp.hasHttpPacket(s.trace_root)) {
-    for (const r of hp.readIndex(s.trace_root)) {
-      const sha = String(r["responseSha256"] || "");
-      const u = String(r["url"] || "");
-      const ctStr = String(r["contentType"] || "");
-      if (sha && u && !httpUrlBySha.has(sha)) {
-        httpUrlBySha.set(sha, {
-          url: u,
-          contentType: ctStr,
-          ts: typeof r["startMs"] === "number" ? r["startMs"] : 0,
-          pid: typeof r["originPid"] === "number" ? r["originPid"] : 0,
-        });
-      }
-    }
-  }
-
   const items: Rec[] = [];
 
-  // 3. jscall/script_*.js & eval_*.js
+  // 5. Emit jscall/script_*.js & eval_*.js artifacts with 1->N instances
   if (fs.existsSync(jscallDir)) {
     const jsFiles = [
       ...globSync(path.join(jscallDir, "script_*.js")),
@@ -360,28 +575,36 @@ tool(
       const isEval = bn.startsWith("eval_");
       const sha = bn.replace(/^(script|eval)_/, "").split("_")[0];
       const evalMeta = isEval ? evalMetaBySha.get(sha) : undefined;
-      const httpMeta = httpUrlBySha.get(sha);
+      const insts = instancesBySha.get(sha) || [];
+      const httpMeta = httpRowsBySha.get(sha)?.[0];
 
-      let url = evalMeta?.execution_context_url || httpMeta?.url || "";
+      const primaryUrl = insts[0]?.url || evalMeta?.execution_context_url || httpMeta?.url || "";
       let itemKind: "script" | "eval" | "worker" = isEval ? "eval" : "script";
-      if (!isEval && url.startsWith("blob:")) itemKind = "worker";
+      if (!isEval && (primaryUrl.startsWith("blob:") || (insts.length > 0 && insts.every((x) => x.realm_kind === "worker")))) {
+        itemKind = "worker";
+      }
 
-      const dictHit = url ? dictByUrl.get(url) : undefined;
       const pids = new Set<number>();
+      for (const inst of insts) if (inst.pid > 0) pids.add(inst.pid);
       if (evalMeta?.pid) pids.add(evalMeta.pid);
       if (httpMeta?.pid) pids.add(httpMeta.pid);
-      if (dictHit) for (const p of dictHit.pids) pids.add(p);
 
       if (wantKind && itemKind !== wantKind) continue;
-      if (wantPid !== null && pids.size > 0 && !pids.has(wantPid)) continue;
-      if (urlContains && !url.includes(urlContains) && !bn.includes(urlContains)) continue;
+      if (wantPid !== null && !pids.has(wantPid)) continue;
+      if (wantRealmKind && !insts.some((x) => x.realm_kind === wantRealmKind) && evalMeta?.realm_kind !== wantRealmKind) continue;
+      if (urlContains && !primaryUrl.includes(urlContains) && !bn.includes(urlContains) &&
+          !insts.some((x) => x.url.includes(urlContains))) continue;
 
       const layout = inspectSourceLayout(f);
+      const resolved = insts.length > 0 || !!primaryUrl;
+      const firstFuncRange = insts.find((x) => x.func_id_range)?.func_id_range;
+      const totalFuncCount = insts.reduce((acc, x) => acc + (x.func_count || 0), 0);
+
       const row: Rec = {
         kind: itemKind,
         file: bn,
         sha256: sha,
-        url,
+        url: primaryUrl,
         size: layout.size,
         padding_bytes: layout.padding_bytes,
         effective_bytes: layout.effective_bytes,
@@ -389,17 +612,23 @@ tool(
         max_line_len: layout.max_line_len,
         line_lens: layout.line_lens_sample,
         pids: [...pids].sort((a, b) => a - b),
+        provenance_status: resolved ? "resolved" : "unknown",
+        ...(!resolved ? { unknown_reason: "no_dict_http_inline_or_blob_match" } : {}),
+        instances: insts.slice(0, 20),
+        instance_count: insts.length,
         preview: evalMeta?.trimmed_code || layout.preview,
       };
-      if (dictHit) {
-        row["func_id_range"] = [dictHit.minId, dictHit.maxId];
-        row["func_count"] = dictHit.count;
+      if (firstFuncRange) {
+        row["func_id_range"] = firstFuncRange;
+        row["func_count"] = totalFuncCount;
       }
       if (evalMeta) {
         row["ts"] = evalMeta.first_ts;
         row["eval_count"] = evalMeta.count;
         row["call_id"] = evalMeta.call_id;
         row["realm_kind"] = evalMeta.realm_kind;
+      } else if (insts[0]?.ts) {
+        row["ts"] = insts[0].ts;
       } else if (httpMeta?.ts) {
         row["ts"] = httpMeta.ts;
       }
@@ -827,19 +1056,45 @@ tool(
 });
 
 // ============================================================================
-// P2-2: get_messages (postMessage cross-realm correlation)
+// P2-2 + T02 + T03 + T06: get_messages (channel-strict, delivery-deduped, failed-attempt-isolated)
 // ============================================================================
+function channelMatchesTarget(channel: string, targetIface: string): boolean {
+  const ch = channel.trim();
+  const tgt = targetIface.trim();
+  if (!ch || !tgt) return false;
+  if (ch === "Worker") {
+    return /WorkerGlobalScope$/i.test(tgt) || tgt === "WorkerGlobalScope";
+  }
+  if (/WorkerGlobalScope$/i.test(ch) || ch === "WorkerGlobalScope") {
+    return tgt === "Worker";
+  }
+  if (ch === "Window") return tgt === "Window";
+  if (ch === "MessagePort") return tgt === "MessagePort";
+  if (ch === "BroadcastChannel") return tgt === "BroadcastChannel";
+  return ch === tgt;
+}
+
+function originOfUrl(u: string): string {
+  try {
+    return new URL(u).origin;
+  } catch {
+    return "";
+  }
+}
+
 tool(
   "get_messages",
-  "Cross-realm postMessage / MessageEvent timeline correlating Window/Worker/" +
-  "MessagePort/BroadcastChannel postMessage calls in domtrace with message " +
-  "event deliveries in event logs (from_context, to_context, target_origin, data_type).",
+  "Cross-realm postMessage / MessageEvent timeline with strict channel & origin " +
+  "compatibility (T02), eventId delivery deduplication (multi-listener = 1 delivery), " +
+  "accurate listener_realm attribution for Worker objects (T03), and separate " +
+  "failed_attempts bucket for throwing postMessage calls (T06).",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       pid: { type: "integer" },
       time_range: { type: "array", items: { type: "integer" }, description: "[start_ts_ms, end_ts_ms]" },
+      include_failed: { type: "boolean", default: true, description: "include failed_attempts array for throwing postMessage calls" },
       limit: { type: "integer", default: 100 },
     },
   },
@@ -849,13 +1104,16 @@ tool(
   const tr = Array.isArray(args["time_range"]) && args["time_range"].length >= 2
     ? [Number(args["time_range"][0]), Number(args["time_range"][1])] as [number, number]
     : null;
+  const includeFailed = args["include_failed"] !== undefined ? !!args["include_failed"] : true;
   const limit = clampLimit(args["limit"] ?? 100);
   const ctxReg = loadContextRegistry(s.trace_root);
 
   const sends: Rec[] = [];
-  const receives: Rec[] = [];
+  const failedAttempts: Rec[] = [];
+  const deliveriesByKey = new Map<string, Rec>();
+  const deliveriesList: Rec[] = [];
 
-  // 1. Collect postMessage calls from run.jsonl
+  // 1. Collect postMessage calls from run.jsonl (T06: separate throwing attempts from enqueued sends)
   const runPath = path.join(s.trace_root, "run.jsonl");
   if (fs.existsSync(runPath)) {
     streamLines(runPath, (line) => {
@@ -871,14 +1129,48 @@ tool(
       const info = ctxReg.inferForRecord(rec);
       const callArgs = Array.isArray(rec["args"]) ? rec["args"] : [];
       const payload = callArgs[0];
-      const targetOrigin = typeof callArgs[1] === "string" ? callArgs[1] : null;
+      const channel = String(rec["interface"] || "Window");
+      const targetOrigin = channel === "Window" && typeof callArgs[1] === "string" ? callArgs[1] : null;
       const dataType = payload === null ? "null" : Array.isArray(payload) ? "array" : typeof payload;
+      const thisObj = (rec["thisObj"] || {}) as Rec;
+      const thisObjId = typeof thisObj["id"] === "string" ? thisObj["id"] : "";
+
+      const excVal = rec["exception"];
+      const hasExc = !!(
+        (typeof excVal === "string" && excVal.length > 0) ||
+        excVal === true ||
+        (typeof rec["exception_name"] === "string" && rec["exception_name"].length > 0)
+      );
+
+      if (hasExc) {
+        failedAttempts.push({
+          ts,
+          seq: rec["seq"],
+          direction: "send_attempt_failed",
+          outcome: "send_attempt_failed",
+          channel,
+          pid,
+          origin_call_id: rec["origin_call_id"] ?? 0,
+          from_context: {
+            pid,
+            context_id: rec["context_id"] ?? 0,
+            realm_kind: info.realm_kind,
+            url: info.execution_context_url,
+          },
+          target_origin: targetOrigin,
+          args_count: callArgs.length,
+          exception: typeof excVal === "string" ? excVal : String(rec["exception_name"] || "Error"),
+        });
+        return;
+      }
 
       sends.push({
         ts,
         seq: rec["seq"],
         direction: "send",
-        channel: String(rec["interface"] || "Window"),
+        outcome: "enqueued",
+        channel,
+        ...(thisObjId ? { target_object_id: thisObjId } : {}),
         pid,
         origin_call_id: rec["origin_call_id"] ?? 0,
         from_context: {
@@ -886,15 +1178,17 @@ tool(
           context_id: rec["context_id"] ?? 0,
           realm_kind: info.realm_kind,
           url: info.execution_context_url,
+          origin: originOfUrl(info.execution_context_url),
         },
         target_origin: targetOrigin,
         data_type: dataType,
         data_preview: truncateText(typeof payload === "string" ? payload : JSON.stringify(payload), 140),
+        match_status: "unmatched",
       });
     });
   }
 
-  // 2. Collect message event deliveries from event/*.jsonl
+  // 2. Collect message event deliveries from event/*.jsonl (T02: dedupe multi-listener by eventId; T03: accurate listener_realm)
   for (const ep of collectLogFiles(s.trace_root, "event")) {
     streamLines(ep, (line) => {
       if (!line.includes('"message"')) return;
@@ -910,46 +1204,146 @@ tool(
       const info = ctxReg.inferForRecord(rec);
       const payload = (rec["payload"] || {}) as Rec;
       const tgt = (rec["target"] || rec["listenerTarget"] || {}) as Rec;
-      receives.push({
+      const targetInterface = String(tgt["interface"] || "");
+      const eventId = typeof rec["eventId"] === "string" && rec["eventId"].length > 0 ? rec["eventId"] : "";
+      const listenerId = typeof rec["listenerId"] === "string" ? rec["listenerId"] : "";
+      const seq = rec["seq"];
+
+      const dedupeKey = eventId ? `${pid}:${eventId}` : `${pid}:seq:${seq}`;
+      const existing = deliveriesByKey.get(dedupeKey);
+      if (existing) {
+        existing["listener_count"] = (existing["listener_count"] as number) + 1;
+        if (listenerId) {
+          const lids = existing["listener_ids"] as string[];
+          if (!lids.includes(listenerId)) lids.push(listenerId);
+        }
+        (existing["listener_seqs"] as unknown[]).push(seq);
+        return;
+      }
+
+      const listenerRealm = {
+        pid,
+        realm_kind: info.realm_kind,
+        url: info.execution_context_url,
+        origin: originOfUrl(info.execution_context_url),
+        ...(info.execution_realm_id ? { execution_realm_id: info.execution_realm_id } : {}),
+      };
+      const delivery: Rec = {
         ts,
-        seq: rec["seq"],
+        seq,
+        delivery_id: eventId || `seq-${pid}-${seq}`,
         direction: "receive",
         event_kind: rec["kind"] || rec["type"],
         pid,
         origin_call_id: rec["origin_call_id"] ?? 0,
+        target_interface: targetInterface,
+        listener_realm: listenerRealm,
         to_context: {
-          pid,
-          realm_kind: info.realm_kind,
-          url: info.execution_context_url,
-          target_interface: tgt["interface"] || "",
+          ...listenerRealm,
+          target_interface: targetInterface,
         },
+        listener_count: 1,
+        listener_ids: listenerId ? [listenerId] : [],
+        listener_seqs: [seq],
         data_bytes: payload["dataBytes"] ?? null,
         last_event_id: payload["lastEventId"] ?? "",
         is_trusted: rec["isTrusted"] ?? payload["isTrusted"] ?? null,
-      });
+      };
+      deliveriesByKey.set(dedupeKey, delivery);
+      deliveriesList.push(delivery);
     });
   }
 
-  // 3. Pair sends -> nearest receive within [0, 80ms]
+  // 3. T02: Channel- & origin-strict pairing (never pair Worker with Window; flag ambiguity honestly)
+  const claimedDeliveries = new Set<string>();
+  const MAX_LATENCY_MS = 500; // accommodates busy worker queues (e.g. 64ms busy loop in Appendix A)
+
   for (const snd of sends) {
     const tS = snd["ts"] as number;
-    let best: Rec | null = null;
-    let bestDelta = 81;
-    for (const rcv of receives) {
-      const d = (rcv["ts"] as number) - tS;
-      if (d >= 0 && d < bestDelta) {
-        bestDelta = d;
-        best = rcv;
+    const channel = String(snd["channel"] || "");
+    const targetOrigin = snd["target_origin"] as string | null;
+    const sndPid = snd["pid"] as number;
+    const isWorkerChannel = channel === "Worker" || /WorkerGlobalScope$/i.test(channel);
+
+    // Filter strictly by channel compatibility, time window, and origin compatibility
+    const compatible: Array<{ del: Rec; delta: number }> = [];
+    let rejectedByOrigin = false;
+
+    for (const del of deliveriesList) {
+      const delId = String(del["delivery_id"]);
+      if (claimedDeliveries.has(delId)) continue;
+      const delTarget = String(del["target_interface"] || "");
+      if (!channelMatchesTarget(channel, delTarget)) continue;
+
+      const delta = (del["ts"] as number) - tS;
+      if (delta < 0 || delta > MAX_LATENCY_MS) continue;
+
+      // Worker <-> WorkerGlobalScope in Chromium runs in the same renderer PID
+      if (isWorkerChannel && (del["pid"] as number) !== sndPid) continue;
+
+      // Window.postMessage targetOrigin check:
+      // Reject if targetOrigin neither matches the inferred listener origin NOR any realm in the delivery's PID
+      if (channel === "Window" && targetOrigin && targetOrigin !== "*" && targetOrigin !== "/") {
+        const toOrigin = String(((del["listener_realm"] || {}) as Rec)["origin"] || "");
+        const delPid = del["pid"] as number;
+        const pidOrigins = new Set(ctxReg.realmsForPid(delPid).map((r) => r.origin).filter(Boolean));
+        if (toOrigin && toOrigin !== targetOrigin && !pidOrigins.has(targetOrigin)) {
+          rejectedByOrigin = true;
+          continue;
+        }
       }
+
+      compatible.push({ del, delta });
     }
-    if (best) {
-      snd["to_context"] = best["to_context"];
-      snd["matched_receive_seq"] = best["seq"];
-      snd["delivery_latency_ms"] = bestDelta;
+
+    if (compatible.length === 0) {
+      snd["match_status"] = "unmatched";
+      snd["outcome"] = rejectedByOrigin ? "origin_mismatch_or_unmatched" : "unmatched_or_dropped";
+      snd["correlation"] = {
+        basis: "channel_and_origin_check",
+        confidence: "unmatched",
+      };
+      continue;
     }
+
+    // Check if there are multiple overlapping sends on the exact same channel/pid with near-identical ts
+    const concurrentSameChannel = sends.filter(
+      (other) => other !== snd && other["channel"] === channel && other["pid"] === sndPid &&
+        Math.abs((other["ts"] as number) - tS) <= 5,
+    );
+    compatible.sort((a, b) => a.delta - b.delta);
+
+    if (concurrentSameChannel.length > 0 && compatible.length > 1) {
+      // Honest ambiguity reporting when multiple concurrent same-channel sends overlap without engine message_id
+      snd["match_status"] = "ambiguous";
+      snd["correlation"] = {
+        basis: "channel_realm_time",
+        confidence: "ambiguous",
+      };
+      snd["candidate_deliveries"] = compatible.slice(0, 4).map((c) => ({
+        delivery_id: c.del["delivery_id"],
+        seq: c.del["seq"],
+        delivery_latency_ms: c.delta,
+        target_interface: c.del["target_interface"],
+      }));
+      continue;
+    }
+
+    const best = compatible[0];
+    claimedDeliveries.add(String(best.del["delivery_id"]));
+    snd["match_status"] = "matched";
+    snd["outcome"] = "delivered";
+    snd["to_context"] = best.del["to_context"];
+    snd["matched_delivery_id"] = best.del["delivery_id"];
+    snd["matched_receive_seq"] = best.del["seq"];
+    snd["delivery_latency_ms"] = best.delta;
+    snd["correlation"] = {
+      basis: "channel_realm_time",
+      confidence: "inferred",
+    };
   }
 
-  const combined = [...sends, ...receives].sort(
+  const combined = [...sends, ...deliveriesList].sort(
     (a, b) => ((a["ts"] as number) || 0) - ((b["ts"] as number) || 0),
   );
   const page = combined.slice(0, limit);
@@ -957,10 +1351,13 @@ tool(
   return makeResult({
     session_id: s.session_id,
     total_sends: sends.length,
-    total_receives: receives.length,
+    total_failed_attempts: failedAttempts.length,
+    total_deliveries: deliveriesList.length,
+    total_receives: deliveriesList.length,
     returned: page.length,
     truncated: combined.length > page.length,
     messages: page,
+    ...(includeFailed && failedAttempts.length > 0 ? { failed_attempts: failedAttempts.slice(0, 50) } : {}),
   }, { traceRoot: s.trace_root, toolName: "get_messages" });
 });
 

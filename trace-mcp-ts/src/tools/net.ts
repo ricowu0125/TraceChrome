@@ -76,9 +76,32 @@ tool(
       .filter(filters as hp.HttpFlowsFilter, mode)
       .map((row) => {
         if ((row["origin_pid"] as number) > 0) {
-          if (mode === "full") return enrichRecordWithRealm(row, ctxReg);
-          const info = ctxReg.inferForRecord(row);
-          return { ...row, realm_kind: info.realm_kind };
+          const resolved = ctxReg.resolveHttpFlowRealm(row);
+          if (mode === "full") {
+            return {
+              ...row,
+              realm_kind: resolved.realm_kind,
+              execution_context_url: resolved.execution_context_url,
+              frame_url: resolved.frame_url,
+              execution_realm_id: resolved.execution_realm_id,
+              execution_context_id: resolved.execution_context_id,
+              realm_resolution: resolved.realm_resolution,
+              ...(resolved.creator_realm_kind
+                ? {
+                    creator_realm_kind: resolved.creator_realm_kind,
+                    creator_context_url: resolved.creator_context_url,
+                    creator_realm_id: resolved.creator_realm_id,
+                  }
+                : {}),
+            };
+          }
+          return {
+            ...row,
+            realm_kind: resolved.realm_kind,
+            ...(resolved.execution_context_id ? { execution_context_id: resolved.execution_context_id } : {}),
+            ...(resolved.creator_realm_kind ? { creator_realm_kind: resolved.creator_realm_kind } : {}),
+            ...(resolved.realm_resolution.startsWith("ambiguous") ? { realm_resolution: resolved.realm_resolution } : {}),
+          };
         }
         return row;
       });
@@ -201,6 +224,20 @@ tool(
       bodyMode,
       saveTo,
     );
+    if ((detail["origin_pid"] as number) > 0) {
+      const ctxReg = loadContextRegistry(s.trace_root);
+      const resolved = ctxReg.resolveHttpFlowRealm(detail);
+      detail["realm_kind"] = resolved.realm_kind;
+      detail["execution_context_url"] = resolved.execution_context_url;
+      detail["execution_realm_id"] = resolved.execution_realm_id;
+      detail["execution_context_id"] = resolved.execution_context_id;
+      detail["realm_resolution"] = resolved.realm_resolution;
+      if (resolved.creator_realm_kind) {
+        detail["creator_realm_kind"] = resolved.creator_realm_kind;
+        detail["creator_context_url"] = resolved.creator_context_url;
+        detail["creator_realm_id"] = resolved.creator_realm_id;
+      }
+    }
     const projected = projectObject(detail, fields, maxBytesPerField);
     return makeResult(projected, { traceRoot: s.trace_root, toolName: "get_request_detail" });
   }
