@@ -7,7 +7,7 @@ import * as chromeMod from "../chrome";
 import * as profiles from "../profiles";
 import { CdpClient, CdpError } from "../cdp";
 import {
-  Session, SessionManager, UnknownSessionError,
+  Session, SessionManager, UnknownSessionError, currentMcpSessionId,
   STATE_CRASHED, STATE_LAUNCHING, STATE_RUNNING, STATE_STOPPED,
 } from "../session";
 import { ToolError, makeResult, tool } from "./common";
@@ -108,10 +108,10 @@ tool(
       },
       headless: {
         type: "boolean",
-        default: true,
+        default: false,
         description:
-          "true (default) runs headless (--headless --disable-gpu); " +
-          "false opens a real visible browser window with hardware GPU and without --headless (navigator.webdriver === false), required for Turnstile/WebGPU/3D fingerprint targets.",
+          "false (default, recommended) opens a real visible browser window with hardware GPU and without --headless (navigator.webdriver === false), required for Turnstile/WebGPU/3D fingerprint targets; " +
+          "set true ONLY for special headless/CI scenarios (--headless --disable-gpu).",
       },
       extra_args: {
         type: "array",
@@ -138,9 +138,11 @@ tool(
       timeout_s: { type: "integer", default: 60 },
     },
   },
-)(function browserStart(this: void, args: Args, mgr?: SessionManager): Record<string, any> {
+)(async function browserStart(this: void, args: Args, mgr?: SessionManager): Promise<Record<string, any>> {
   const m = mgr || getMgr();
   const s = m.newSession();
+  const mcpClientId = currentMcpSessionId();
+  m.bindClientSession(mcpClientId, s.session_id);
   m.setState(s, STATE_LAUNCHING);
   let traceEnv: Record<string, string>;
   try {
@@ -153,13 +155,14 @@ tool(
   const profileName = typeof tp === "string"
     ? tp
     : tp ? "custom" : profiles.DEFAULT_PROFILE;
+  const headless = args["headless"] !== undefined ? !!args["headless"] : false;
   let res: chromeMod.StartResult;
   try {
-    res = chromeMod.startChrome(
+    res = await chromeMod.startChromeAsync(
       m, s,
       args["url"],
       traceEnv,
-      args["headless"] !== undefined ? !!args["headless"] : true,
+      headless,
       args["extra_args"],
       args["timeout_s"] !== undefined ? args["timeout_s"] : 60,
     );
@@ -188,6 +191,7 @@ tool(
     trace_root: s.trace_root,
     chrome_pid: res.pid,
     devtools_ws: res.devtools_ws,
+    headless,
     profile: profileName,
     env_applied: res.env_applied,
     removed_locks: res.removed_locks,
@@ -198,7 +202,7 @@ tool(
 tool(
   "browser_stop",
   "Stop chrome for the session: SIGTERM -> grace -> SIGKILL the whole process " +
-  "group, then wait for jsonl sizes to settle. Returns rc/exit_path/file stats.",
+  "group, then wait for jsonl sizes to settle (non-blocking async). Returns rc/exit_path/file stats.",
   {
     type: "object",
     properties: {
@@ -206,7 +210,7 @@ tool(
       grace_ms: { type: "integer", default: 3000 },
     },
   },
-)(function browserStop(this: void, args: Args, mgr?: SessionManager): Record<string, any> {
+)(async function browserStop(this: void, args: Args, mgr?: SessionManager): Promise<Record<string, any>> {
   const m = mgr || getMgr();
   const s = sessionOf(args, m);
   if (s.state !== STATE_RUNNING && s.state !== STATE_LAUNCHING && s.state !== STATE_CRASHED) {
@@ -218,10 +222,10 @@ tool(
   let rc: number | null = null;
   const exitPath = "sigterm_grace";
   if (s.chrome_pgid) {
-    rc = chromeMod.killGroup(
+    rc = await chromeMod.killGroupAsync(
       s.chrome_pgid, args["grace_ms"] !== undefined ? args["grace_ms"] : 3000);
   }
-  chromeMod.waitSilent(s.trace_root, 1.0, 10.0);
+  await chromeMod.waitSilentAsync(s.trace_root, 1.0, 10.0);
   m.setState(s, STATE_STOPPED);
   const files: Array<Record<string, any>> = [];
   let scriptCount = 0;

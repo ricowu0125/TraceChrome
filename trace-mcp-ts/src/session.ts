@@ -6,6 +6,21 @@
 import * as fs from "fs";
 import * as path from "path";
 import { randomUUID } from "crypto";
+import { AsyncLocalStorage } from "async_hooks";
+
+export interface McpRequestContext {
+  mcpSessionId?: string;
+}
+
+const mcpContextStorage = new AsyncLocalStorage<McpRequestContext>();
+
+export function runWithMcpContext<T>(ctx: McpRequestContext, fn: () => T): T {
+  return mcpContextStorage.run(ctx, fn);
+}
+
+export function currentMcpSessionId(): string | undefined {
+  return mcpContextStorage.getStore()?.mcpSessionId;
+}
 
 export const CHROME_BIN_DEFAULT = "/data/chromium/src/out/Default/chrome";
 export const MCP_ROOT_DEFAULT = "/data/trace/trace-mcp-ts";
@@ -99,6 +114,7 @@ export class SessionManager {
   sessionsDir: string;
   registryPath: string;
   sessions: Map<string, Session>;
+  private clientDefaultSession = new Map<string, string>(); // Mcp-Session-Id -> browser session_id
 
   constructor(mcpRoot?: string | null, chromeBin: string = CHROME_BIN_DEFAULT) {
     this.mcpRoot = mcpRoot || process.env.TRACE_MCP_ROOT || MCP_ROOT_DEFAULT;
@@ -108,6 +124,22 @@ export class SessionManager {
     fs.mkdirSync(this.sessionsDir, { recursive: true });
     this.sessions = new Map();
     this.loadRegistry();
+  }
+
+  bindClientSession(mcpSessionId: string | undefined, sessionId: string): void {
+    if (!mcpSessionId || !sessionId) return;
+    this.clientDefaultSession.set(mcpSessionId, sessionId);
+  }
+
+  unbindClientSession(sessionId: string): void {
+    for (const [k, v] of this.clientDefaultSession.entries()) {
+      if (v === sessionId) this.clientDefaultSession.delete(k);
+    }
+  }
+
+  getClientSessionId(mcpSessionId?: string): string | undefined {
+    const id = mcpSessionId || currentMcpSessionId();
+    return id ? this.clientDefaultSession.get(id) : undefined;
   }
 
   // ---- 注册表持久化 ----------------------------------------------------
@@ -137,7 +169,7 @@ export class SessionManager {
 
   private saveRegistry(): void {
     fs.mkdirSync(path.dirname(this.registryPath), { recursive: true });
-    const tmp = this.registryPath + ".tmp";
+    const tmp = `${this.registryPath}.tmp.${process.pid}.${randomUUID().slice(0, 8)}`;
     const payload = {
       sessions: [...this.sessions.values()].map(sessionToDict),
     };
@@ -156,8 +188,15 @@ export class SessionManager {
     return s;
   }
 
-  get(sessionId?: string | null): Session {
-    /** sessionId 缺省 = 唯一 running 会话（或最近创建的会话）。 */
+  get(sessionId?: string | null, mcpSessionId?: string): Session {
+    /**
+     * 解析目标会话（多 Agent 并发安全）：
+     * 1. 显式传入 session_id → 精确查找；
+     * 2. 未传 session_id 且当前 HTTP 客户端（Mcp-Session-Id）已绑定自身浏览器会话 → 优先返回该客户端自己的会话；
+     * 3. 否则若全局仅有 1 个 running/launching 会话 → 返回该唯一运行会话；
+     * 4. 若全局存在 >=2 个 running/launching 会话且当前客户端未绑定 → 显式抛错拒绝，绝不静默串台；
+     * 5. 若无运行中会话 → 回退最近创建的会话（方便离线复盘）。
+     */
     if (sessionId) {
       const s = this.sessions.get(sessionId);
       if (s === undefined) {
@@ -165,9 +204,20 @@ export class SessionManager {
       }
       return s;
     }
+    const boundSid = this.getClientSessionId(mcpSessionId);
+    if (boundSid) {
+      const bound = this.sessions.get(boundSid);
+      if (bound !== undefined) return bound;
+    }
     const running = [...this.sessions.values()].filter(
       (s) => s.state === STATE_RUNNING || s.state === STATE_LAUNCHING);
     if (running.length === 1) return running[0];
+    if (running.length >= 2) {
+      const ids = running.map((s) => s.session_id).join(", ");
+      throw new UnknownSessionError(
+        `multiple running sessions (${ids}); pass session_id explicitly to avoid cross-agent interference`,
+      );
+    }
     if (this.sessions.size === 0) {
       throw new UnknownSessionError("no sessions; call browser_start first");
     }

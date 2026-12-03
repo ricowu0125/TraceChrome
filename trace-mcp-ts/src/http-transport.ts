@@ -164,7 +164,9 @@ export function startHttpTransport(
       }
     }
 
-    const resp: JsonRpcResponse | null = await core.dispatch(msg);
+    const resp: JsonRpcResponse | null = await core.dispatch(msg, {
+      mcpSessionId: sessionId || undefined,
+    });
     const headers: Record<string, string> = {
       "Content-Type": "application/json",
       ...corsHeaders,

@@ -15,11 +15,6 @@ import { getMgr, sessionOf, dropCdp, cdpFor } from "./control";
 type Args = Record<string, any>;
 type Rec = Record<string, unknown>;
 
-function sleepSync(ms: number): void {
-  const buf = new SharedArrayBuffer(4);
-  Atomics.wait(new Int32Array(buf), 0, 0, ms);
-}
-
 tool(
   "list_sessions",
   "List the session registry (state, trace_root, chrome_pid, profile, url_history).",
@@ -439,6 +434,7 @@ tool(
   }
   if (!keepTrace) {
     rmPath(s.trace_root);
+    m.unbindClientSession(s.session_id);
     m.setState(s, STATE_ARCHIVED);
   } else {
     m.setState(s, "stopped");

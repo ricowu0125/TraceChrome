@@ -67,8 +67,8 @@
     "headless": false
   }
   ```
-  - `headless: false`：不传 `--headless`，开启真实硬件 GPU，且 **`navigator.webdriver === false`**。
-  - `headless: true`：后台静默运行（附加 `--headless --disable-gpu`），适合常规轻量页面或受控本地测试；未传 `url` 时默认打开 `about:blank` 避免 `chrome://newtab` 噪声。
+  - `headless: false`（**默认**）：不传 `--headless`，开启真实硬件 GPU，且 **`navigator.webdriver === false`**；支持多 Agent 并发共用同一 HTTP MCP（按 `Mcp-Session-Id` 自动绑定各自会话，互不串台）。
+  - `headless: true`（仅特殊无头/CI 场景显式指定）：后台静默运行（附加 `--headless --disable-gpu`）；未传 `url` 时默认打开 `about:blank` 避免 `chrome://newtab` 噪声。
 - **主动触发降级/交互分支采证（`v0.5.0`）**：
   - 先 `browser_start(trace_profile="full", headless=false)`（不传 `url` 停在 `about:blank`），再调用 `browser_navigate(url="https://target.example/", preload_script="...")`，通过 CDP `Page.addScriptToEvaluateOnNewDocument` 在页面任何脚本执行前注入受控宿主替换脚本（如降级 Canvas/TextMetrics/GPU），主动触发低信任/交互分支并采集决策路径（**`preload_script` 仅用于采证，严禁用于交付**）。
 - **7 档 `trace_profile`**：

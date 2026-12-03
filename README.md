@@ -213,17 +213,17 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 ## 三、21 个 MCP 工具完整使用手册
 
-多数工具的 `session_id` 参数可省略：当前只有一个 `running` 会话时自动选用它，否则选用最近创建的会话；同时开启多个会话时请显式传入 `session_id`。
+多数工具的 `session_id` 参数可省略：HTTP 模式下每个 Agent 客户端（`Mcp-Session-Id`）在调用 `browser_start` 后会自动绑定自己的默认浏览器会话，互不串台；若存在多个并发运行会话且当前客户端未绑定，省略 `session_id` 会显式报错拒绝，防止误操作他人浏览器。
 
 ### 1. 浏览器与会话生命周期控制（9 个工具）
 
 #### ① `browser_start` —— 启动浏览器并注入 Trace 环境
 - **参数**：
-  - `url`（`string`，可选）：启动后初始打开的 URL。
+  - `url`（`string`，可选）：启动后初始打开的 URL（不传时默认打开 `about:blank`）。
   - `trace_profile`（`string | object`，默认 `"jscall"`）：预设档位名（`minimal` / `dom` / `jscall` / `jscall-opcode` / `wasm` / `network` / `full`）或显式 `MOZ_DOM_*` 键值对象。
-  - `headless`（`boolean`，默认 `true`）：
-    - `false`（**有头真机模式，强风控/Turnstile/WebGPU 首选**）：弹出真实窗口，启用 Apple Metal 硬件 GPU，不传 `--headless`，**`navigator.webdriver === false`**；
-    - `true`（无头模式）：后台静默运行，自动附加 `--headless --disable-gpu`。
+  - `headless`（`boolean`，**默认 `false`**）：
+    - `false`（**默认有头真机模式**）：弹出真实窗口，启用 Apple Metal 硬件 GPU，不传 `--headless`，**`navigator.webdriver === false`**；
+    - `true`（仅特殊无头/CI 场景显式开启）：后台静默运行，自动附加 `--headless --disable-gpu`。
   - `extra_env`（`object`，可选）：附加或覆盖白名单内的 `MOZ_DOM_*` 环境变量。
   - `extra_args`（`string[]`，可选）：附加 Chromium 启动命令行参数（注：`--no-sandbox` 与 `--no-first-run` 恒自动注入）。
   - `timeout_s`（`integer`，默认 `60`）：等待 DevTools 端口就绪超时秒数。
@@ -405,6 +405,11 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 ---
 
 ## 五、版本更新记录（Changelog）
+
+### `v0.5.1`（2026-12-03，`trace-mcp-ts` 多 Agent 并发隔离加固与默认有头模式）
+- **多 Agent 并发安全隔离**：HTTP 模式下按 `Mcp-Session-Id`（`AsyncLocalStorage`）自动绑定各 Agent 自己的默认浏览器 `session_id`，双 Agent 同时启停/操作浏览器省略 `session_id` 也不会串台；存在 ≥ 2 个运行中会话且客户端未绑定时显式报错拒绝，杜绝静默误操作。
+- **全异步非阻塞启停与端口防冲突**：`browser_start` / `browser_stop` 改为纯异步非阻塞实现（Node `net` 端口预留去重表 + 原生 `http.get` 探活），双 Agent 同时启停浏览器互不阻塞事件循环；`sessions.json` / `shell-config.json` / `mcp-port.json` 改用唯一 `.tmp.<pid>.<rand>` 原子写，消除多进程竞态。
+- **默认有头模式（`headless: false`）**：`browser_start` 与默认配置均改为 `headless: false`（默认真实窗口 + Apple Metal GPU + `navigator.webdriver === false`），仅特殊场景显式传 `headless: true`。
 
 ### `v0.5.0`（2026-12-02，Chromium `149.0.7796.0` 内核全平台对象与入/出参类型体系升级 + `trace-mcp-ts` 29 → 32 工具）
 - **发行包**：`TraceChromium-v0.5.0-149.0.7796.0-arm64-mac.zip`
@@ -670,12 +675,12 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 
 ## 3. Complete 21-Tool MCP Manual
 
-`session_id` is optional on most tools: when omitted, the single active `running` session (or most recently created session) is selected automatically. Pass `session_id` explicitly when running multiple sessions concurrently.
+`session_id` is optional on most tools: over HTTP, each Agent client (`Mcp-Session-Id`) is automatically bound to its own browser session upon `browser_start` (preventing cross-agent interference); if multiple running sessions exist and the caller is unbound, omitting `session_id` throws an explicit error rather than silently hijacking another Agent's browser.
 
 ### 3.1 Browser & Session Lifecycle (10 Tools)
 
 1. **`browser_start`** — Launch Chromium with trace env vars.
-   - Params: `url?`, `trace_profile?` (`minimal`/`dom`/`jscall`/`jscall-opcode`/`wasm`/`network`/`full` or `MOZ_DOM_*` map, default `"jscall"`), `headless?` (default `true`; set `false` for headed Metal GPU mode with `navigator.webdriver === false`), `extra_env?`, `extra_args?`, `timeout_s?` (default `60`).
+   - Params: `url?` (defaults to `"about:blank"` when omitted), `trace_profile?` (`minimal`/`dom`/`jscall`/`jscall-opcode`/`wasm`/`network`/`full` or `MOZ_DOM_*` map, default `"jscall"`), `headless?` (**default `false`** for headed Metal GPU mode with `navigator.webdriver === false`; set `true` only for special headless/CI cases), `extra_env?`, `extra_args?`, `timeout_s?` (default `60`).
    - Returns: `{ session_id, trace_root, chrome_pid, devtools_ws, profile, env_applied, chrome_log }`.
 2. **`browser_navigate`** — Minimal-footprint CDP navigation (`Page.navigate` only; **never calls `Runtime.enable`**).
    - Params: `url` (required), `wait_until?` (`"load" | "idle" | "none"`, default `"load"`), `timeout_ms?` (default `30000`), `session_id?`.
@@ -733,6 +738,11 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ---
 
 ## 5. Changelog
+
+### `v0.5.1` (2026-12-03, `trace-mcp-ts` Multi-Agent Concurrency Hardening & Headed Default)
+- **Multi-Agent Session Isolation**: Binds each HTTP client's `Mcp-Session-Id` (via `AsyncLocalStorage`) to its own browser `session_id` upon `browser_start`, eliminating cross-agent interference when omitting `session_id`; unbound callers targeting ambiguous multiple running sessions receive an explicit error instead of silently hijacking another session.
+- **Non-Blocking Async Start/Stop & Collision-Safe Persistence**: Converted `browser_start` and `browser_stop` to fully async non-blocking flows (Node `net` ephemeral port allocation with 15s reservation dedupe + native `http.get` DevTools probe); atomic unique `.tmp.<pid>.<rand>` writes for `sessions.json`, `shell-config.json`, and `mcp-port.json`.
+- **Headed Mode by Default (`headless: false`)**: Both `browser_start` and `defaultConfig` now default to `headless: false` (real window, hardware GPU, `navigator.webdriver === false`); pass `headless: true` only for special headless/CI cases.
 
 ### `v0.5.0` (2026-12-02, Chromium `149.0.7796.0` Full-Platform Object/Type/Blob Kernel Upgrade + `trace-mcp-ts` 29 → 32 Tools)
 - **Release Archive**: `TraceChromium-v0.5.0-149.0.7796.0-arm64-mac.zip`

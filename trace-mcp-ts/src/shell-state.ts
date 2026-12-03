@@ -21,7 +21,7 @@ export function defaultConfig(dataDir: string): ShellConfig {
       "/data/chromium/src/out/Default/chrome",
     traceDir: path.join(dataDir, "traces"),
     profile: "jscall",
-    headless: true,
+    headless: false,
   };
 }
 
@@ -38,7 +38,7 @@ export function loadConfig(dataDir: string): ShellConfig {
 export function saveConfig(dataDir: string, cfg: ShellConfig): void {
   fs.mkdirSync(dataDir, { recursive: true });
   const p = path.join(dataDir, "shell-config.json");
-  const tmp = p + ".tmp";
+  const tmp = `${p}.tmp.${process.pid}.${Math.random().toString(16).slice(2, 10)}`;
   fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), "utf8");
   fs.renameSync(tmp, p);
 }

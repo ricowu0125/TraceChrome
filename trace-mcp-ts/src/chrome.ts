@@ -5,12 +5,16 @@
  */
 import * as fs from "fs";
 import * as path from "path";
+import * as net from "net";
+import * as http from "http";
 import { spawn, execFileSync, ChildProcess } from "child_process";
 import { randomUUID } from "crypto";
 import { Session, SessionManager } from "./session";
 
 export const DEVTOOLS_POLL_S = 0.2;
 export const DEVTOOLS_TIMEOUT_S = 30;
+
+const RESERVED_PORTS = new Map<number, number>(); // port -> expireTsMs (prevents concurrent collisions)
 
 export class ChromeError extends Error {
   constructor(msg: string) {
@@ -20,9 +24,50 @@ export class ChromeError extends Error {
 }
 
 function sleepSync(ms: number): void {
-  /** 同步 sleeps（Atomics.wait；工具 handler 是同步语义，与 Python 版一致）。 */
+  /** 同步 sleeps（Atomics.wait；保留给同步测试辅助）。 */
   const buf = new SharedArrayBuffer(4);
   Atomics.wait(new Int32Array(buf), 0, 0, ms);
+}
+
+function sleepAsync(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function pruneReservedPorts(): void {
+  const now = Date.now();
+  for (const [p, exp] of RESERVED_PORTS.entries()) {
+    if (exp <= now) RESERVED_PORTS.delete(p);
+  }
+}
+
+function reservePortInMemory(port: number): void {
+  pruneReservedPorts();
+  RESERVED_PORTS.set(port, Date.now() + 15000);
+}
+
+export async function pickDevtoolsPortAsync(): Promise<number> {
+  /** 异步非阻塞分配空闲 DevTools 端口，并用内存短期预留表避免同毫秒双 Agent 并发撞端口。 */
+  pruneReservedPorts();
+  for (let attempt = 0; attempt < 20; attempt++) {
+    const port = await new Promise<number>((resolve, reject) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.once("error", reject);
+      srv.listen(0, "127.0.0.1", () => {
+        const addr = srv.address();
+        const p = typeof addr === "object" && addr ? addr.port : 0;
+        srv.close((err) => {
+          if (err) reject(err);
+          else resolve(p);
+        });
+      });
+    });
+    if (Number.isFinite(port) && port > 0 && port <= 65535 && !RESERVED_PORTS.has(port)) {
+      reservePortInMemory(port);
+      return port;
+    }
+  }
+  throw new ChromeError("failed to reserve a unique DevTools port");
 }
 
 function pickDevtoolsPort(): number {
@@ -37,6 +82,7 @@ function pickDevtoolsPort(): number {
   if (!Number.isFinite(port) || port <= 0 || port > 65535) {
     throw new ChromeError("failed to reserve a DevTools port");
   }
+  reservePortInMemory(port);
   return port;
 }
 
@@ -76,6 +122,27 @@ function readDevtoolsFromHttp(port: number): [number, string] | null {
     return null;
   }
   return parseDevtoolsVersion(raw);
+}
+
+function readDevtoolsFromHttpAsync(port: number): Promise<[number, string] | null> {
+  return new Promise((resolve) => {
+    const req = http.get(
+      { host: "127.0.0.1", port, path: "/json/version", timeout: 1000 },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          resolve(null);
+          return;
+        }
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => resolve(parseDevtoolsVersion(Buffer.concat(chunks).toString("utf8"))));
+        res.on("error", () => resolve(null));
+      },
+    );
+    req.on("timeout", () => { req.destroy(); resolve(null); });
+    req.on("error", () => resolve(null));
+  });
 }
 
 export function readDevtoolsPort(profileDir: string): [number, string] | null {
@@ -132,7 +199,7 @@ export function startChrome(
   s: Session,
   url: string | null | undefined,
   traceEnv: Record<string, string>,
-  headless = true,
+  headless = false,
   extraArgs?: string[] | null,
   timeoutS = 60,
   devtoolsTimeoutS = DEVTOOLS_TIMEOUT_S,
@@ -195,6 +262,98 @@ export function startChrome(
   }
   if (!portWs) {
     killGroup(chromePid);
+    throw new ChromeError(
+      `DevTools not ready on port ${devtoolsPort} within ${devtoolsTimeoutS}s; see ${chromeLogPath}`);
+  }
+
+  const [port, wsPath] = portWs;
+  const devtoolsWs = `ws://127.0.0.1:${port}${wsPath}`;
+  const envApplied: Record<string, string> = {};
+  for (const [k, v] of Object.entries(env)) {
+    if (k.startsWith("MOZ_DOM_")) envApplied[k] = v as string;
+  }
+  return {
+    pid: chromePid,
+    pgid: chromePid,
+    devtools_port: port,
+    devtools_ws_path: wsPath,
+    devtools_ws: devtoolsWs,
+    trace_run_id: traceRunId,
+    argv,
+    env_applied: envApplied,
+    removed_locks: removed,
+    chrome_log: chromeLogPath,
+    proc,
+  };
+}
+
+export async function startChromeAsync(
+  mgr: SessionManager,
+  s: Session,
+  url: string | null | undefined,
+  traceEnv: Record<string, string>,
+  headless = false,
+  extraArgs?: string[] | null,
+  timeoutS = 60,
+  devtoolsTimeoutS = DEVTOOLS_TIMEOUT_S,
+): Promise<StartResult> {
+  /** 异步非阻塞 spawn chrome + 轮询 /json/version（支持多 Agent 并发启停不卡事件循环）。 */
+  const profileDir = path.join(s.trace_root, "profile");
+  fs.mkdirSync(profileDir, { recursive: true });
+  const removed = cleanProfileLocks(profileDir);
+
+  const traceRunId = randomUUID().replace(/-/g, "").slice(0, 12);
+  const env: NodeJS.ProcessEnv = { ...process.env, ...traceEnv };
+  env["MOZ_DOM_TRACE_FILE"] = path.join(s.trace_root, "run.jsonl");
+  env["MOZ_DOM_TRACE_RUN_ID"] = traceRunId;
+  if (env["MOZ_DOM_TRACE_ASYNC"] === undefined) {
+    env["MOZ_DOM_TRACE_ASYNC"] = "0";
+  }
+
+  const argv: string[] = [mgr.chromeBin];
+  if (headless) {
+    argv.push("--headless", "--disable-gpu");
+  }
+  const devtoolsPort = await pickDevtoolsPortAsync();
+  argv.push(
+    "--no-sandbox", "--no-first-run",
+    `--user-data-dir=${profileDir}`,
+    `--remote-debugging-port=${devtoolsPort}`,
+  );
+  if (extraArgs) argv.push(...extraArgs);
+  argv.push(url || "about:blank");
+
+  const chromeLogPath = path.join(s.trace_root, "chrome.log");
+  const logf = fs.openSync(chromeLogPath, "a");
+
+  const proc = spawn(argv[0], argv.slice(1), {
+    env,
+    stdio: ["ignore", logf, logf],
+    detached: true,
+    windowsHide: true,
+  });
+  fs.closeSync(logf);
+  proc.unref();
+
+  const chromePid = proc.pid as number;
+  s.chrome_pid = chromePid;
+  s.chrome_pgid = chromePid;
+  s.gate_path = env["MOZ_DOM_TRACE_GATE"] || null;
+
+  const deadline = Date.now() + devtoolsTimeoutS * 1000;
+  let portWs: [number, string] | null = null;
+  while (Date.now() < deadline) {
+    const rc: number | null = proc.exitCode;
+    if (rc !== null) {
+      throw new ChromeError(
+        `chrome exited rc=${rc} before DevTools was ready; see ${chromeLogPath}`);
+    }
+    portWs = readDevtoolsPort(profileDir) || await readDevtoolsFromHttpAsync(devtoolsPort);
+    if (portWs) break;
+    await sleepAsync(DEVTOOLS_POLL_S * 1000);
+  }
+  if (!portWs) {
+    await killGroupAsync(chromePid);
     throw new ChromeError(
       `DevTools not ready on port ${devtoolsPort} within ${devtoolsTimeoutS}s; see ${chromeLogPath}`);
   }
@@ -293,6 +452,65 @@ export function waitSilent(traceRoot: string, quietS = 1.0, timeoutS = 10.0): vo
   const deadline = Date.now() + timeoutS * 1000;
   while (Date.now() < deadline) {
     sleepSync(Math.min(250, quietS * 1000));
+    const cur = sizes();
+    if (mapEq(cur, last)) {
+      if ((Date.now() - lastChange) / 1000 >= quietS) return;
+    } else {
+      last = cur;
+      lastChange = Date.now();
+    }
+  }
+}
+
+export async function killGroupAsync(
+  pgid: number, graceMs = 3000, sig: NodeJS.Signals = "SIGTERM",
+): Promise<number | null> {
+  /** 异步非阻塞 SIGTERM -> 等 grace -> SIGKILL 整组。 */
+  try {
+    process.kill(-pgid, sig);
+  } catch {
+    return null;
+  }
+  const deadline = Date.now() + graceMs;
+  while (Date.now() < deadline) {
+    if (!groupAlive(pgid)) return null;
+    await sleepAsync(100);
+  }
+  try {
+    process.kill(-pgid, "SIGKILL");
+  } catch {
+    /* 组已消失 */
+  }
+  for (let i = 0; i < 50; i++) {
+    if (!groupAlive(pgid)) break;
+    await sleepAsync(100);
+  }
+  return null;
+}
+
+export async function waitSilentAsync(traceRoot: string, quietS = 1.0, timeoutS = 10.0): Promise<void> {
+  /** 异步非阻塞等待 jsonl/bin 尺寸静默 >= quietS。 */
+  const sizes = (): Map<string, number> => {
+    const out = new Map<string, number>();
+    const walk = (dir: string) => {
+      let names: string[];
+      try { names = fs.readdirSync(dir); } catch { return; }
+      for (const fn of names) {
+        const p = path.join(dir, fn);
+        let st: fs.Stats;
+        try { st = fs.statSync(p); } catch { continue; }
+        if (st.isDirectory()) walk(p);
+        else if (fn.endsWith(".jsonl") || fn.endsWith(".bin")) out.set(p, st.size);
+      }
+    };
+    walk(traceRoot);
+    return out;
+  };
+  let last = sizes();
+  let lastChange = Date.now();
+  const deadline = Date.now() + timeoutS * 1000;
+  while (Date.now() < deadline) {
+    await sleepAsync(Math.min(250, quietS * 1000));
     const cur = sizes();
     if (mapEq(cur, last)) {
       if ((Date.now() - lastChange) / 1000 >= quietS) return;

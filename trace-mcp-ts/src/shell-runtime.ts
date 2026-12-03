@@ -78,7 +78,7 @@ export class ShellRuntime {
     };
     fs.mkdirSync(this.dataDir, { recursive: true });
     this.discoveryPath = path.join(this.dataDir, "mcp-port.json");
-    const tmp = this.discoveryPath + ".tmp";
+    const tmp = `${this.discoveryPath}.tmp.${process.pid}`;
     fs.writeFileSync(tmp, JSON.stringify(discovery, null, 2), "utf8");
     fs.renameSync(tmp, this.discoveryPath);
     this.log(`MCP HTTP up: ${this.http.url} (discovery: ${this.discoveryPath})`);

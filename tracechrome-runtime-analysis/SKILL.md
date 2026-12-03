@@ -85,7 +85,7 @@ TraceChrome MCP（v0.5.0，32 个工具，Chromium 149 内核级无侵入取证�
      "headless": false
    }
    ```
-   - `headless: false` 启用真机 Metal GPU 且不传 `--headless`，确保 **`navigator.webdriver === false`**；
+   - `headless` 默认即为 **`false`**（有头真机模式，启用硬件 GPU 且不传 `--headless`，确保 **`navigator.webdriver === false`**；仅在特殊无头/CI 场景才显式传 `headless: true`）；支持多 Agent 并发共用同一 HTTP MCP 服务（按 `Mcp-Session-Id` 自动隔离各自浏览器会话，互不串台）；
    - `trace_profile: "full"` 一次采集全部通道（DOM + 60+ 宿主值对象展开 + 精确 `value_type`/`arg_types`/`argObjs`/`argBuffers` + TypedArray/Float16/Float32 解码与 `blobs/` 内容寻址落盘 + `Error`/`DOMException` `{name, message, code}` + Promise 全生命周期 `call_seq`/`promise_id` + 函数级 `jscall` 字典与调用树 + 16MB `http_packet` 自动解压 + `entropy` 熵源 + `exception_throw` 含被 `try/catch` 吞掉的异常 + `storage`/`cookie`/`event`/`wasm`/`websocket`）。
    - **热循环折叠与 Blob 落盘调优**：默认单函数非顶层调用超过 `320` 次会折叠为 `call_aggregate`（顶层根调用永不折叠，内部副作用零丢失），需要深看高频函数时传 `{"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}`（或 `"0"`）；二进制缓冲区（Canvas 像素/Audio 样本/Crypto 摘要/WebGL `readPixels`/OPFS 等）默认单文件 `≤ 4MB` 自动落盘至 `blobs/`，可通过 `MOZ_DOM_TRACE_BLOB_MAX_BYTES` 调整。
    - **主动触发降级/交互分支采证**：若浏览器自动通过而本地 Node 进入交互分支，可用 `browser_navigate(url="...", preload_script="...")` 在页面脚本执行前注入受控宿主替换脚本触发交互分支，再用 `get_decision_probe` + `get_call_detail(direction="ancestors")` 定位真实决策读取面与决策函数（`preload_script` 仅用于采证，严禁用于交付）。

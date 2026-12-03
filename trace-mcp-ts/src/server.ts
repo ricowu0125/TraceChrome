@@ -10,7 +10,7 @@
  * 同步直调入口 callToolSync 供单测 / e2e 脚本绕过 MCP 层直接驱动 handler。
  */
 import * as readline from "readline";
-import { SessionManager } from "./session";
+import { SessionManager, McpRequestContext, runWithMcpContext } from "./session";
 import { TOOLS, ToolError } from "./tools/common";
 // tool 模块 side-effect 导入（注册 TOOLS——与 Python server.py 的 bind import 同构）
 import "./tools/control";
@@ -92,7 +92,7 @@ export class McpServerCore {
   }
 
   /** transport 无关分发。notification（无 id）→ null。 */
-  async dispatch(msg: JsonRpcRequest): Promise<JsonRpcResponse | null> {
+  async dispatch(msg: JsonRpcRequest, ctx?: McpRequestContext): Promise<JsonRpcResponse | null> {
     if (msg.id === undefined || msg.id === null) {
       return null; // notification
     }
@@ -113,7 +113,7 @@ export class McpServerCore {
       }
       if (msg.method === "tools/call") {
         const p = (msg.params || {}) as { name?: string; arguments?: Record<string, unknown> };
-        const res = await this.callTool(String(p.name), p.arguments || {});
+        const res = await runWithMcpContext(ctx || {}, () => this.callTool(String(p.name), p.arguments || {}));
         const result: Record<string, unknown> = { content: res.content };
         if (res.structuredContent !== undefined) {
           result["structuredContent"] = res.structuredContent;
