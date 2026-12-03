@@ -4,13 +4,14 @@ import * as assert from "node:assert/strict";
 import * as fs from "fs";
 import * as path from "path";
 import * as os from "os";
-import { loadConfig, saveConfig, defaultConfig, countTraceFiles } from "../src/shell-state";
+import { loadConfig, saveConfig, defaultConfig, countTraceFiles, DEFAULT_TRACE_DIR } from "../src/shell-state";
 
 test("shell-state: default + roundtrip", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rt-shell-"));
   const cfg = defaultConfig(tmp);
   assert.equal(cfg.profile, "jscall");
-  assert.ok(cfg.traceDir.startsWith(tmp));
+  assert.equal(cfg.headless, false);
+  assert.equal(cfg.traceDir, process.env.TRACE_MCP_ROOT || DEFAULT_TRACE_DIR);
   cfg.profile = "network";
   saveConfig(tmp, cfg);
   const back = loadConfig(tmp);

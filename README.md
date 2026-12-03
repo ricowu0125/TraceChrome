@@ -68,7 +68,7 @@ node dist/node-main.js \
 | `TRACE_MCP_PORT`（环境变量） | 随机空闲端口（常用 `60148`） | 指定 HTTP MCP 服务监听端口（仅绑定 `127.0.0.1`） |
 | `--data-dir <DIR>` | `./shell-data` | 持久化配置（`config.json`）、端口发现文件（`mcp-port.json`）及默认会话存储根目录 |
 | `--chrome-bin <PATH>` | 自动探测 | 指定 `Chromium.app/Contents/MacOS/Chromium` 二进制绝对路径（会持久化写入 `<data-dir>/config.json`） |
-| `--trace-dir <DIR>` | `<data-dir>/traces` | 覆盖会话跟踪日志输出根目录（每个会话位于 `<trace-dir>/sessions/<timestamp>-<session_id>/`） |
+| `--trace-dir <DIR>` | `~/Downloads/TraceChromeLog` | 覆盖会话跟踪日志输出根目录（每个会话位于 `<trace-dir>/sessions/<timestamp>-<session_id>/`） |
 | `--profile <GEAR>` | `jscall` | 设置 UI/自动启动时的默认跟踪档位 |
 | `--auto-start [URL]` | 不自动启动 | 启动 HTTP 服务后立即自动拉起一个浏览器跟踪会话 |
 | `--quit-after <MS>` | 不自动退出 | 运行指定毫秒数后优雅关闭所有会话并退出（用于自动化脚本） |
@@ -79,7 +79,7 @@ node dist/node-main.js \
 
 ```bash
 TRACE_CHROME_BIN="/绝对路径/Chromium.app/Contents/MacOS/Chromium" \
-TRACE_MCP_ROOT="$HOME/Library/Application Support/trace-shell/traces" \
+TRACE_MCP_ROOT="$HOME/Downloads/TraceChromeLog" \
 node /绝对路径/trace-mcp-ts/dist/server-main.js
 ```
 
@@ -532,7 +532,7 @@ node dist/node-main.js \
 | `TRACE_MCP_PORT` (env) | Random free port (commonly `60148`) | HTTP MCP server port (binds to `127.0.0.1` only) |
 | `--data-dir <DIR>` | `./shell-data` | Directory for persisted config (`config.json`), port discovery (`mcp-port.json`), and default session storage |
 | `--chrome-bin <PATH>` | Auto-detected | Absolute path to `Chromium.app/Contents/MacOS/Chromium` (persisted to `<data-dir>/config.json`) |
-| `--trace-dir <DIR>` | `<data-dir>/traces` | Override root directory for trace session logs (each session writes to `<trace-dir>/sessions/<timestamp>-<session_id>/`) |
+| `--trace-dir <DIR>` | `~/Downloads/TraceChromeLog` | Override root directory for trace session logs (each session writes to `<trace-dir>/sessions/<timestamp>-<session_id>/`) |
 | `--profile <GEAR>` | `jscall` | Default trace profile for UI / `--auto-start` |
 | `--auto-start [URL]` | Disabled | Automatically launch a traced browser session right after the HTTP server boots |
 | `--quit-after <MS>` | Disabled | Gracefully stop all sessions and exit after `<MS>` milliseconds (useful for automation) |
@@ -543,7 +543,7 @@ For clients that spawn the MCP server directly as a stdio subprocess:
 
 ```bash
 TRACE_CHROME_BIN="/absolute/path/to/Chromium.app/Contents/MacOS/Chromium" \
-TRACE_MCP_ROOT="$HOME/Library/Application Support/trace-shell/traces" \
+TRACE_MCP_ROOT="$HOME/Downloads/TraceChromeLog" \
 node /absolute/path/to/trace-mcp-ts/dist/server-main.js
 ```
 

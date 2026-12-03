@@ -4,6 +4,7 @@
  * 一轮浏览 = 一个 session = 一个 trace_root = <mcp_root>/sessions/<UTC>-<短id>/。
  */
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
 import { randomUUID } from "crypto";
 import { AsyncLocalStorage } from "async_hooks";
@@ -23,7 +24,7 @@ export function currentMcpSessionId(): string | undefined {
 }
 
 export const CHROME_BIN_DEFAULT = "/data/chromium/src/out/Default/chrome";
-export const MCP_ROOT_DEFAULT = "/data/trace/trace-mcp-ts";
+export const MCP_ROOT_DEFAULT = path.join(os.homedir(), "Downloads", "TraceChromeLog");
 
 export const STATE_CREATED = "created";
 export const STATE_LAUNCHING = "launching";

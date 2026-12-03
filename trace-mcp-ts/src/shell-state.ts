@@ -1,6 +1,9 @@
 /** Persistent configuration & trace directory helpers for the MCP HTTP daemon. */
 import * as fs from "fs";
+import * as os from "os";
 import * as path from "path";
+
+export const DEFAULT_TRACE_DIR = path.join(os.homedir(), "Downloads", "TraceChromeLog");
 
 export interface ShellConfig {
   chromeBin: string;
@@ -13,13 +16,13 @@ export const PROFILE_GEAR_ORDER = [
   "minimal", "dom", "jscall", "jscall-opcode", "wasm", "network", "full",
 ];
 
-export function defaultConfig(dataDir: string): ShellConfig {
+export function defaultConfig(_dataDir: string): ShellConfig {
   return {
     chromeBin:
       process.env.TRACE_CHROME_BIN ||
       process.env.TRACE_CHROME ||
       "/data/chromium/src/out/Default/chrome",
-    traceDir: path.join(dataDir, "traces"),
+    traceDir: process.env.TRACE_MCP_ROOT || DEFAULT_TRACE_DIR,
     profile: "jscall",
     headless: false,
   };

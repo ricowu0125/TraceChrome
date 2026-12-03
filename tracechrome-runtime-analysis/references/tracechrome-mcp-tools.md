@@ -6,7 +6,7 @@
 
 ## 一、TraceChrome 会话目录与文件布局
 
-每次调用 `browser_start` 会创建一个隔离会话目录 `trace_root`（默认位于 `~/Library/Application Support/trace-shell/traces/sessions/<UTC时间戳>-<session_id>/`）：
+每次调用 `browser_start` 会创建一个隔离会话目录 `trace_root`（默认位于 `~/Downloads/TraceChromeLog/sessions/<UTC时间戳>-<session_id>/`，亦可通过 `--trace-dir` 或 `TRACE_MCP_ROOT` 覆盖）：
 
 ```text
 <trace_root>/
