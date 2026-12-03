@@ -82,22 +82,25 @@ export function dropCdp(s: Session): void {
 
 tool(
   "browser_start",
-  "Start chrome with Trace env injected (isolated profile, " +
-  "a non-zero remote-debugging port). Returns session_id + trace_root + devtools_ws.",
+  "Start TraceChrome with full kernel-level tracing enabled by default (trace_profile='full', " +
+  "headed window headless=false, isolated profile, non-zero remote-debugging port, logs under ~/Downloads/TraceChromeLog). " +
+  "Returns session_id + trace_root + devtools_ws.",
   {
     type: "object",
     properties: {
-      url: { type: "string", description: "initial URL (optional)" },
+      url: { type: "string", description: "initial URL (optional; defaults to about:blank so browser_navigate(preload_script) can run cleanly)" },
       trace_profile: {
+        default: "full",
         description:
-          "profile name (minimal|dom|jscall|jscall-opcode|wasm|network|full; default 'jscall') " +
+          "profile name (minimal|dom|jscall|jscall-opcode|wasm|network|full; default 'full') " +
           "or explicit MOZ_DOM_* env map. Gear overview: " +
-          "'minimal'=DOM get/set; 'dom'=DOM+event+storage+cookie; " +
-          "'jscall'=dom+JS call tree/dict/script source dump; " +
-          "'jscall-opcode'=jscall+per-bytecode trace (huge output); " +
-          "'wasm'=jscall+Wasm dump/insn/calls; " +
-          "'network'=jscall+URLLoader HTTP raw packets (auto-decompressed)+WebSocket frames/handshakes; " +
-          "'full'=all of the above (except per-bytecode trace) + entropy (Date.now/performance.now/Math.random/crypto) + caught exception_throw + Reflect/Intl/iterator + unfilter all high-frequency APIs.",
+          "'full' (DEFAULT, recommended)=ALL channels enabled cleanly with async jscall writer & 320-call hot-loop folding " +
+          "(DOM + 60+ host value objects + blobs/ binary dumps + Promise .then() async lineage + JS call tree/dict/sources + " +
+          "URLLoader 16MB auto-decompressed HTTP + WebSocket + Wasm dump/insn/call + entropy Date.now/performance.now/Math.random/crypto + " +
+          "caught exception_throw + Reflect/Intl/iterator + unfiltered high-freq APIs, everything except per-bytecode opcode trace); " +
+          "'network'=jscall+HTTP+WebSocket; 'wasm'=jscall+Wasm; 'jscall'=dom+JS call tree/dict/sources; " +
+          "'dom'=DOM+event+storage+cookie; 'minimal'=DOM get/set only; " +
+          "'jscall-opcode'=jscall+per-bytecode trace (huge output, only when bytecode-level trace is needed).",
         oneOf: [
           {
             type: "string",
@@ -121,17 +124,22 @@ tool(
       extra_env: {
         type: "object",
         description:
-          "extra MOZ_DOM_* env overrides (whitelisted, startup-cached at chrome start; MOZ_DOM_TRACE_ASYNC='0' is injected by default unless overridden). " +
+          "extra MOZ_DOM_* env overrides (whitelisted, startup-cached at chrome start; MOZ_DOM_TRACE_ASYNC='0' is injected for domtrace while MOZ_DOM_JSCALL_ASYNC='1' runs jscall writes asynchronously off the main thread by default). " +
           "Key tuning vars: " +
-          "MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT (per-function non-root call detail cap before folding into type:'call_aggregate'; default '320', set '5000' to keep first 5000 calls per function or '0' to disable folding and record every single call), " +
+          "MOZ_DOM_JSCALL_ASYNC ('1' default = non-blocking double-buffered background writer drained at exit; '0' = sync), " +
+          "MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT (per-function non-root call detail cap before folding into type:'call_aggregate'; default '320' keeps all root calls, DOM/network side effects, and Promise async chains intact without triggering anti-bot timing checks; avoid setting '0' globally on VM-heavy anti-bot pages—prefer MOZ_DOM_JSCALL_SAMPLE_EVERY or MOZ_DOM_JSCALL_SCRIPT_URL instead), " +
+          "MOZ_DOM_JSCALL_SAMPLE_EVERY (record 1 full detail every N non-root calls and aggregate the rest; default '1'), " +
+          "MOZ_DOM_JSCALL_QUEUE_MAX_BYTES (async writer high-water auto-degrade threshold to call_aggregate; default '33554432' = 32MB), " +
           "MOZ_DOM_JSCALL_MAX_RECORDS (per-process jscall record circuit breaker; default '2000000', '0' to disable), " +
           "MOZ_DOM_JSCALL_MAX_FILE_BYTES (per-process jscall file byte cap; default '536870912' = 512MB), " +
-          "MOZ_DOM_TRACE_MAX_VALUE_BYTES (max UTF-8 bytes per serialized string/value in run.jsonl before UTF-8 codepoint boundary truncation; default '16384', range 256..16777216), " +
+          "MOZ_DOM_TRACE_STACK_DEPTH (max JS stack frames captured on DOM records; default '16', range 0..64), " +
+          "MOZ_DOM_TRACE_MAX_VALUE_BYTES (max UTF-8 bytes per serialized string/value in run.jsonl; default '16384', range 256..16777216; for MCP responses pass max_bytes_per_field=0 to disable truncation), " +
+          "MOZ_DOM_TRACE_BLOB_MAX_BYTES (max bytes per binary buffer dumped to blobs/; default '4194304' = 4MB, '0' to disable), " +
           "MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES (max captured HTTP body bytes; default '16777216' = 16MB), " +
           "MOZ_DOM_HTTP_PACKET_CAPTURE_URL (CSV substring filter for HTTP body capture; empty = capture all), " +
           "MOZ_DOM_JSCALL_SCRIPT_URL (CSV substring filter for jscall script recording), " +
           "MOZ_DOM_JSCALL_OPCODE_TRACE ('1' to enable bytecode trace) & MOZ_DOM_JSCALL_OPCODE_URL (CSV URL filter or '*' for bytecode trace), " +
-          "MOZ_DOM_TRACE_UNFILTER (CSV member names to exempt from default noise blacklist, e.g. 'requestAnimationFrame,getComputedStyle,getBoundingClientRect'), " +
+          "MOZ_DOM_TRACE_UNFILTER (CSV member names exempt from noise blacklist), " +
           "MOZ_DOM_TRACE_GATE (path to gate file for runtime open/close via set_trace_config), " +
           "MOZ_DOM_TRACE_SELFTEST ('1' to output instrumented_interfaces.json).",
       },

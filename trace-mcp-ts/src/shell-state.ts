@@ -23,7 +23,7 @@ export function defaultConfig(_dataDir: string): ShellConfig {
       process.env.TRACE_CHROME ||
       "/data/chromium/src/out/Default/chrome",
     traceDir: process.env.TRACE_MCP_ROOT || DEFAULT_TRACE_DIR,
-    profile: "jscall",
+    profile: "full",
     headless: false,
   };
 }

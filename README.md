@@ -69,7 +69,7 @@ node dist/node-main.js \
 | `--data-dir <DIR>` | `./shell-data` | 持久化配置（`config.json`）、端口发现文件（`mcp-port.json`）及默认会话存储根目录 |
 | `--chrome-bin <PATH>` | 自动探测 | 指定 `Chromium.app/Contents/MacOS/Chromium` 二进制绝对路径（会持久化写入 `<data-dir>/config.json`） |
 | `--trace-dir <DIR>` | `~/Downloads/TraceChromeLog` | 覆盖会话跟踪日志输出根目录（每个会话位于 `<trace-dir>/sessions/<timestamp>-<session_id>/`） |
-| `--profile <GEAR>` | `jscall` | 设置 UI/自动启动时的默认跟踪档位 |
+| `--profile <GEAR>` | `full` | 设置 UI/自动启动时的默认跟踪档位 |
 | `--auto-start [URL]` | 不自动启动 | 启动 HTTP 服务后立即自动拉起一个浏览器跟踪会话 |
 | `--quit-after <MS>` | 不自动退出 | 运行指定毫秒数后优雅关闭所有会话并退出（用于自动化脚本） |
 
@@ -146,11 +146,11 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 |---|---|---|
 | `minimal` | 仅观察 DOM 属性读写基线 | `MOZ_DOM_TRACE=1`（仅写 `run.jsonl` 的 `get`/`set`/`call`/`construct`） |
 | `dom` | DOM + 事件 + 存储 + Cookie | `minimal` + `MOZ_DOM_EVENT_TRACE_FULL=1` + `MOZ_DOM_STORAGE_TRACE=1` + `MOZ_DOM_STORAGE_IDB_TRACE=1` + `MOZ_DOM_COOKIE_TRACE=1` |
-| `jscall`（**默认**） | 常规脚本行为分析与调用树因果追踪 | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1`（产出 `jscall/*.jsonl`、`*.bin`、`*.dict.jsonl` 及 `script_*.js`/`eval_*.js` 源码落盘） |
+| `jscall` | 常规脚本行为分析与调用树因果追踪 | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1`（产出 `jscall/*.jsonl`、`*.bin`、`*.dict.jsonl` 及 `script_*.js`/`eval_*.js` 源码落盘） |
 | `jscall-opcode` | V8 字节码单步级深度追踪 | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1`（逐条字节码派发落盘，体积巨大，建议配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定目标脚本 URL） |
 | `wasm` | WebAssembly 模块与跨界调用分析 | `jscall` + `MOZ_DOM_WASM_DUMP=1` + `MOZ_DOM_WASM_INSN=1` + `MOZ_DOM_WASM_CALL=1`（落盘 `.wasm` 二进制、编译元信息、指令与 JS↔Wasm 互调） |
 | `network` | 网络请求与 JS 调用点关联抓包 | `jscall` + `MOZ_DOM_HTTP_PACKET_TRACE=1` + `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES=16777216` + `MOZ_DOM_WS_TRACE=1`（内核 URLLoader 直写，带 `origin_call_id` 与 gzip/br/deflate 自动解压） |
-| `full` | 复杂安全机制/遥测/沙箱全量采集（推荐档） | 开启除逐字节码外的**全部通道**：`dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1`（时间/随机数/UUID 熵源）+ `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1`（含被 `try/catch` 吞掉的异常）+ `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER`（豁免全部高频 API 黑名单） |
+| `full`（**默认**） | 复杂安全机制/遥测/沙箱全量采集（推荐档） | 开启除逐字节码外的**全部通道**：`dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1`（时间/随机数/UUID 熵源）+ `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1`（含被 `try/catch` 吞掉的异常）+ `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER`（豁免全部高频 API 黑名单） |
 
 ---
 
@@ -220,7 +220,7 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 #### ① `browser_start` —— 启动浏览器并注入 Trace 环境
 - **参数**：
   - `url`（`string`，可选）：启动后初始打开的 URL（不传时默认打开 `about:blank`）。
-  - `trace_profile`（`string | object`，默认 `"jscall"`）：预设档位名（`minimal` / `dom` / `jscall` / `jscall-opcode` / `wasm` / `network` / `full`）或显式 `MOZ_DOM_*` 键值对象。
+  - `trace_profile`（`string | object`，**默认 `"full"`**）：预设档位名（`minimal` / `dom` / `jscall` / `jscall-opcode` / `wasm` / `network` / `full`）或显式 `MOZ_DOM_*` 键值对象。
   - `headless`（`boolean`，**默认 `false`**）：
     - `false`（**默认有头真机模式**）：弹出真实窗口，启用 Apple Metal 硬件 GPU，不传 `--headless`，**`navigator.webdriver === false`**；
     - `true`（仅特殊无头/CI 场景显式开启）：后台静默运行，自动附加 `--headless --disable-gpu`。
@@ -543,7 +543,7 @@ node dist/node-main.js \
 | `--data-dir <DIR>` | `./shell-data` | Directory for persisted config (`config.json`), port discovery (`mcp-port.json`), and default session storage |
 | `--chrome-bin <PATH>` | Auto-detected | Absolute path to `Chromium.app/Contents/MacOS/Chromium` (persisted to `<data-dir>/config.json`) |
 | `--trace-dir <DIR>` | `~/Downloads/TraceChromeLog` | Override root directory for trace session logs (each session writes to `<trace-dir>/sessions/<timestamp>-<session_id>/`) |
-| `--profile <GEAR>` | `jscall` | Default trace profile for UI / `--auto-start` |
+| `--profile <GEAR>` | `full` | Default trace profile for UI / `--auto-start` |
 | `--auto-start [URL]` | Disabled | Automatically launch a traced browser session right after the HTTP server boots |
 | `--quit-after <MS>` | Disabled | Gracefully stop all sessions and exit after `<MS>` milliseconds (useful for automation) |
 
@@ -620,11 +620,11 @@ Pass `trace_profile` when calling `browser_start` (or `set_trace_config`) to sel
 |---|---|---|
 | `minimal` | Baseline DOM property reads/writes only | `MOZ_DOM_TRACE=1` (`run.jsonl` `get`/`set`/`call`/`construct` only) |
 | `dom` | DOM + Events + Storage + Cookies | `minimal` + `MOZ_DOM_EVENT_TRACE_FULL=1` + `MOZ_DOM_STORAGE_TRACE=1` + `MOZ_DOM_STORAGE_IDB_TRACE=1` + `MOZ_DOM_COOKIE_TRACE=1` |
-| `jscall` (**default**) | General JS execution analysis & call-tree causality | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1` (writes `jscall/*.jsonl`, `*.bin`, `*.dict.jsonl`, and `script_*.js`/`eval_*.js` sources) |
+| `jscall` | General JS execution analysis & call-tree causality | `dom` + `MOZ_DOM_JSCALL_TRACE=1` + `MOZ_DOM_JSCALL_SOURCE=1` (writes `jscall/*.jsonl`, `*.bin`, `*.dict.jsonl`, and `script_*.js`/`eval_*.js` sources) |
 | `jscall-opcode` | V8 bytecode-level single-step tracing | `jscall` + `MOZ_DOM_JSCALL_OPCODE_TRACE=1` (very large output; pair with `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` to scope to target script URLs) |
 | `wasm` | WebAssembly module dumping & JS↔Wasm boundary calls | `jscall` + `MOZ_DOM_WASM_DUMP=1` + `MOZ_DOM_WASM_INSN=1` + `MOZ_DOM_WASM_CALL=1` (dumps `.wasm` binaries, metadata, instructions, and cross-boundary calls) |
 | `network` | Kernel-level HTTP/WS capture linked to JS `origin_call_id` | `jscall` + `MOZ_DOM_HTTP_PACKET_TRACE=1` + `MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES=16777216` + `MOZ_DOM_WS_TRACE=1` (direct `URLLoader` capture with auto gzip/br/deflate decompression) |
-| `full` | Full-channel Web security research & sandbox telemetry capture (recommended) | Enables **all channels except per-opcode**: `dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1` (time/RNG/UUID entropy) + `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1` (captures swallowed `try/catch` exceptions) + `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER` (disables high-frequency API blacklist) |
+| `full` (**default**) | Full-channel Web security research & sandbox telemetry capture (recommended) | Enables **all channels except per-opcode**: `dom` + `jscall` + `wasm` + `network` + `MOZ_DOM_ENTROPY_TRACE=1` (time/RNG/UUID entropy) + `MOZ_DOM_JSCALL_CAUGHT_EXCEPTION=1` (captures swallowed `try/catch` exceptions) + `MOZ_DOM_JSCALL_NATIVE=1` + `MOZ_DOM_TRACE_OPERATORS=1` + `MOZ_DOM_TRACE_INTERNAL=1` + `MOZ_DOM_TRACE_MAX_VALUE_BYTES=16384` + `MOZ_DOM_TRACE_UNFILTER` (disables high-frequency API blacklist) |
 
 ### 2.2 Complete `extra_env` Whitelist Reference
 
@@ -690,7 +690,7 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ### 3.1 Browser & Session Lifecycle (10 Tools)
 
 1. **`browser_start`** — Launch Chromium with trace env vars.
-   - Params: `url?` (defaults to `"about:blank"` when omitted), `trace_profile?` (`minimal`/`dom`/`jscall`/`jscall-opcode`/`wasm`/`network`/`full` or `MOZ_DOM_*` map, default `"jscall"`), `headless?` (**default `false`** for headed Metal GPU mode with `navigator.webdriver === false`; set `true` only for special headless/CI cases), `extra_env?`, `extra_args?`, `timeout_s?` (default `60`).
+   - Params: `url?` (defaults to `"about:blank"` when omitted), `trace_profile?` (`minimal`/`dom`/`jscall`/`jscall-opcode`/`wasm`/`network`/`full` or `MOZ_DOM_*` map, **default `"full"`**), `headless?` (**default `false`** for headed Metal GPU mode with `navigator.webdriver === false`; set `true` only for special headless/CI cases), `extra_env?`, `extra_args?`, `timeout_s?` (default `60`).
    - Returns: `{ session_id, trace_root, chrome_pid, devtools_ws, profile, env_applied, chrome_log }`.
 2. **`browser_navigate`** — Minimal-footprint CDP navigation (`Page.navigate` only; **never calls `Runtime.enable`**).
    - Params: `url` (required), `wait_until?` (`"load" | "idle" | "none"`, default `"load"`), `timeout_ms?` (default `30000`), `session_id?`.

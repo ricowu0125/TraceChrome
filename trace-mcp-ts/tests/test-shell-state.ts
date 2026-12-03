@@ -9,7 +9,7 @@ import { loadConfig, saveConfig, defaultConfig, countTraceFiles, DEFAULT_TRACE_D
 test("shell-state: default + roundtrip", () => {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rt-shell-"));
   const cfg = defaultConfig(tmp);
-  assert.equal(cfg.profile, "jscall");
+  assert.equal(cfg.profile, "full");
   assert.equal(cfg.headless, false);
   assert.equal(cfg.traceDir, process.env.TRACE_MCP_ROOT || DEFAULT_TRACE_DIR);
   cfg.profile = "network";

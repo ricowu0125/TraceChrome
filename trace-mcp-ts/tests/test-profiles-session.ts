@@ -17,10 +17,13 @@ function tmpRoot(): string {
 }
 
 describe("profiles", () => {
-  test("default jscall", () => {
+  test("default full", () => {
     const env = profiles.resolveProfile(null);
     assert.equal(env["MOZ_DOM_JSCALL_TRACE"], "1");
     assert.equal(env["MOZ_DOM_JSCALL_SOURCE"], "1");
+    assert.equal(env["MOZ_DOM_HTTP_PACKET_TRACE"], "1");
+    assert.equal(env["MOZ_DOM_ENTROPY_TRACE"], "1");
+    assert.equal(env["MOZ_DOM_JSCALL_CAUGHT_EXCEPTION"], "1");
     assert.equal(env["MOZ_DOM_TRACE"], "1");
     assert.equal(env["MOZ_DOM_TRACE_ASYNC"], "0"); // 自动追加
   });

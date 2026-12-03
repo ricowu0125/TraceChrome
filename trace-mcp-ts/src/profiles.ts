@@ -155,7 +155,7 @@ export const PROFILES: Record<string, Record<string, string>> = {
   },
 };
 
-export const DEFAULT_PROFILE = "jscall";
+export const DEFAULT_PROFILE = "full";
 
 // MCP server 启动 chrome 时必然追加的（不含 TRACE_FILE/RUN_ID）
 export const AUTO_ENV: Record<string, string> = { MOZ_DOM_TRACE_ASYNC: "0" };
