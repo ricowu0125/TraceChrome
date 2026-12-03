@@ -4,8 +4,8 @@ description: >-
   面向 Web 安全研究与浏览器运行时分析的技术技能（TraceChrome MCP + Node 宿主兼容闭环）。
   用于分析客户端脚本执行链、请求签名与设备遥测参数（如 h5st、a_bogus、sensor_data 等）、
   各类前端人机校验交互流、组合校验与签名链、登录态协议流以及 WebSocket 长连接协议。
-  通过 TraceChrome MCP 21 个工具（browser_start/wait_for/get_summary/get_call_tree/get_call_detail/get_http_flows/get_request_detail/get_records/get_wasm）
-  采集并分析真实 Chromium 浏览器内核执行证据，再在本地 Node 沙箱中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 原生 toString 保护）
+  通过 TraceChrome MCP 32 个工具（browser_start/browser_navigate[preload_script]/wait_for/get_summary/get_api_footprint/list_scripts/get_call_tree/get_call_detail[ancestors]/get_http_flows/get_request_detail/get_records/get_blob/get_canvas_sequences/get_decision_probe/get_messages/get_exceptions/get_wasm）
+  采集并分析真实 Chromium 浏览器内核执行证据（含 60+ 宿主值对象展开、精确入/出参类型、TypedArray/Float16/Float32 数值解码与 blobs/ 内容寻址落盘、Error/DOMException 完整文案、通用对象血缘与 Promise 全生命周期），再在本地 Node 沙箱中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 原生 toString 保护）
   迭代收敛到可独立验证的 code.js（或 runtime/*.code.js）、test.py、param_info.md 与 补环境进展清单.md。
 ---
 
@@ -56,12 +56,13 @@ description: >-
 ## 二、工具分工与 TraceChrome MCP 取证准则
 
 ```text
-TraceChrome MCP（29 个工具，Chromium 内核级无侵入取证）
-  ├─ 采集控制：browser_start / browser_navigate / eval_js / wait_for（total_flow_count/new_flow_count）/ set_trace_config / browser_stop
-  ├─ 网络报文：get_http_flows（精简 compact + fields/where）/ get_request_detail（body: text|base64|none|save）/ get_websocket_handshakes / get_websocket_frames
-  ├─ 调用与源码：get_summary（含 http_packet 与 realms）/ get_call_tree（支持 roots_only）/ get_call_detail（含 root scheduled_by）/ get_func_dict / list_scripts / get_script_source（支持 byte_range & around_col）
-  ├─ 高阶聚合诊断：get_api_footprint（按 Realm 聚合宿主 API）/ get_roots / get_root_causes / get_exceptions（签名去重）/ diff_sessions / get_messages（postMessage 跨 Realm 关联）/ snapshot_scripts
-  └─ 全通道真值：get_records（mode: compact|raw|aggregate|timeline + Realm 标注 + fields/where）+ get_wasm
+TraceChrome MCP（v0.5.0，32 个工具，Chromium 149 内核级无侵入取证）
+  ├─ 采集控制：browser_start / browser_navigate（支持 preload_script 受控降级注入）/ eval_js / wait_for（total_flow_count/new_flow_count）/ set_trace_config / browser_stop
+  ├─ 网络报文：get_http_flows（分离执行 Realm 与创建者 Realm + fields/where）/ get_request_detail（body: text|base64|none|save）/ get_websocket_handshakes / get_websocket_frames
+  ├─ 调用与源码：get_summary（含 http_packet、realms、worker_instances）/ get_call_tree（支持 roots_only）/ get_call_detail（支持 direction: children|ancestors|both 与 root scheduled_by）/ get_func_dict / list_scripts（1→N 源码溯源）/ get_script_source（支持 byte_range & around_col）
+  ├─ 高阶聚合与取证：get_api_footprint（支持 include_workers_of、独立 worker_instance_id、cursor 真分页）/ get_roots / get_root_causes / get_exceptions（签名去重）/ diff_sessions / get_messages（严格通道+eventId 去重+failed_attempts+sender_call_id/receiver_task_id）/ snapshot_scripts
+  ├─ 二进制与状态机专查：get_blob（解码 blobs/*.bin：float16/float32/uint8clamped 等 12 dtype + hex/base64）/ get_canvas_sequences（Canvas 2D / WebGL / WebAudio 读回序列分组）/ get_decision_probe（决策前同 Realm+Worker 宿主读取窗口）
+  └─ 全通道真值：get_records（mode: compact[<512B 对象不截断]|raw|aggregate|timeline + object_lineage + context_state + draw_sequence_id + value_type/arg_types/argObjs/argBuffers/rejected_reason/exception_detail）+ get_wasm
 
 本地 Node 补环境观察层（assets/rtproxy.js）
   └─ rtwatch（轻量宿主 Proxy）+ rt_log + proxylog.jsonl（每次启动覆盖、递增 seq）+ WeakMap fun_to_native
@@ -85,9 +86,10 @@ TraceChrome MCP（29 个工具，Chromium 内核级无侵入取证）
    }
    ```
    - `headless: false` 启用真机 Metal GPU 且不传 `--headless`，确保 **`navigator.webdriver === false`**；
-   - `trace_profile: "full"` 一次采集全部通道（DOM + `CSSStyleDeclaration` 拦截器 + 宿主对象/集合展开 + 函数级 `jscall` 字典与调用树 + 16MB `http_packet` 自动解压 + `entropy` 熵源 + `exception_throw` 含被 `try/catch` 吞掉的异常 + `storage`/`cookie`/`event`/`wasm`/`websocket`）。
-   - **热循环折叠调优**：默认单函数非顶层调用超过 `320` 次会折叠为 `call_aggregate`（顶层根调用永不折叠，内部触发的所有 DOM/网络/新函数副作用零丢失）；如需对高频函数保留更多单步明细，在 `browser_start` 的 `extra_env` 中传 `{"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}`（或 `"0"` 彻底关闭折叠）。
-2. **小输出优先（禁止盲扫大日志）**：遵循 `get_summary()`（查看全通道含 `http_packet` 与 `realms`）→ `get_api_footprint` / `get_records(mode="aggregate")` / `list_scripts` / `get_exceptions(dedupe=true)` / `get_http_flows(fields=[...])` → 单条 `get_call_detail` / `get_request_detail(body="text"|"save")` / `get_script_source(byte_range/around_col)`。需要完整展开字段、完整参数或完整调用栈时，`get_records` 传 `mode: "raw"`。对超大本地目录也可用 `scripts/trace_query.py` 做 `search / range / get` 无损复取。
+   - `trace_profile: "full"` 一次采集全部通道（DOM + 60+ 宿主值对象展开 + 精确 `value_type`/`arg_types`/`argObjs`/`argBuffers` + TypedArray/Float16/Float32 解码与 `blobs/` 内容寻址落盘 + `Error`/`DOMException` `{name, message, code}` + Promise 全生命周期 `call_seq`/`promise_id` + 函数级 `jscall` 字典与调用树 + 16MB `http_packet` 自动解压 + `entropy` 熵源 + `exception_throw` 含被 `try/catch` 吞掉的异常 + `storage`/`cookie`/`event`/`wasm`/`websocket`）。
+   - **热循环折叠与 Blob 落盘调优**：默认单函数非顶层调用超过 `320` 次会折叠为 `call_aggregate`（顶层根调用永不折叠，内部副作用零丢失），需要深看高频函数时传 `{"MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT": "5000"}`（或 `"0"`）；二进制缓冲区（Canvas 像素/Audio 样本/Crypto 摘要/WebGL `readPixels`/OPFS 等）默认单文件 `≤ 4MB` 自动落盘至 `blobs/`，可通过 `MOZ_DOM_TRACE_BLOB_MAX_BYTES` 调整。
+   - **主动触发降级/交互分支采证**：若浏览器自动通过而本地 Node 进入交互分支，可用 `browser_navigate(url="...", preload_script="...")` 在页面脚本执行前注入受控宿主替换脚本触发交互分支，再用 `get_decision_probe` + `get_call_detail(direction="ancestors")` 定位真实决策读取面与决策函数（`preload_script` 仅用于采证，严禁用于交付）。
+2. **小输出优先（禁止盲扫大日志）**：遵循 `get_summary()`（查看全通道、`http_packet`、`realms` 与 `worker_instances`）→ `get_api_footprint(include_workers_of=..., limit_per_realm=200)` / `get_records(mode="aggregate")` / `list_scripts` / `get_exceptions(dedupe=true)` / `get_http_flows(fields=[...])` → 单条 `get_call_detail(direction="both"|"ancestors")` / `get_request_detail(body="text"|"save")` / `get_script_source(byte_range/around_col)` / `get_blob(full_ref, format="typed", dtype=...)` / `get_canvas_sequences` / `get_decision_probe`。Canvas 像素、Audio 样本、FontFace reject 文案、Crypto 摘要均已在 trace 与 `blobs/` 中完整留存，**无需再手工去浏览器重放取值**。对超大本地目录也可用 `scripts/trace_query.py` 做 `search / range / get` 无损复取。
 
 ---
 
@@ -116,7 +118,7 @@ TraceChrome MCP（29 个工具，Chromium 内核级无侵入取证）
 按当前所处阶段只读对应文档：
 
 ### 核心取证与工具规范
-- `references/tracechrome-mcp-tools.md`：TraceChrome MCP 21 工具用法、7 档 `trace_profile`、`extra_env` 调优、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
+- `references/tracechrome-mcp-tools.md`：TraceChrome MCP `v0.5.0` 32 工具用法、7 档 `trace_profile`、`extra_env` 调优、60+ 宿主对象与 `blobs/` 二进制解码、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
 - `references/tool-boundaries.md`：TraceChrome MCP、`rtproxy.js`、`code.js`、`test.py` 之间的严格职责边界
 - `references/scope-rules.md`：任务作用范围与文件改动边界
 - `references/progress-checklist.md`：`补环境进展清单.md` 的标准结构与 Checkpoint 写法

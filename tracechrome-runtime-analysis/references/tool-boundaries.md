@@ -6,10 +6,11 @@
 
 ## 1. TraceChrome MCP（浏览器侧唯一真值与抓包取证层）
 
-TraceChrome MCP 提供 21 个工具，直接驱动内核插桩版 Chromium（`Chromium.app`）并读取结构化落盘日志，承担以下全部浏览器侧职责：
-- **请求链与报文基线**：`get_http_flows` / `get_request_detail`（内核 `URLLoader` 无侵入抓包，支持 16MB 压缩体自动解压并精确关联 `origin_pid` 与 `origin_call_id`）+ `get_websocket_handshakes` / `get_websocket_frames`。无需额外依赖 Reqable MCP 或第三方代理抓包软件。
-- **JS 调用链与源码定位**：`get_summary` / `get_call_tree` / `get_call_detail` / `get_func_dict` / `get_script_source`，覆盖函数级调用栈、`eval_call`、`exception_throw`、`reflect`、`intl_call`、`call_aggregate` 及所有落盘的 `script_*.js` / `eval_*.js`。
-- **DOM/BOM 真值与运行时状态**：`get_records(log="domtrace"|"cookie"|"storage"|"event"|"entropy"|"wasm", mode="raw")` 及 `get_wasm`。
+TraceChrome MCP（`v0.5.0`）提供 **32 个工具**，直接驱动内核插桩版 Chromium `149.0.7796.0`（`Chromium.app`）并读取结构化落盘日志，承担以下全部浏览器侧职责：
+- **请求链与报文基线**：`get_http_flows`（分离执行 Realm 与创建者 Realm）/ `get_request_detail`（内核 `URLLoader` 无侵入抓包，支持 16MB 压缩体自动解压与 `body="save"` 落盘，精确关联 `origin_pid` 与 `origin_call_id`）+ `get_websocket_handshakes` / `get_websocket_frames`。无需额外依赖第三方代理抓包软件。
+- **JS 调用链、分支回溯与源码定位**：`get_summary`（含 `realms` 与 `worker_instances`）/ `list_scripts`（`1→N` 溯源）/ `get_call_tree` / `get_call_detail`（支持 `direction="ancestors"|"both"` 分支前回溯与 root `scheduled_by`）/ `get_roots` / `get_root_causes` / `get_exceptions` / `get_func_dict` / `get_script_source`（支持 `byte_range` 与 `around_col`）/ `snapshot_scripts` / `diff_sessions`。
+- **DOM/BOM 真值、二进制样本与状态机专查**：`get_api_footprint`（支持 `include_workers_of` 合并 Worker 读取与 `cursor` 分页）/ `get_messages`（严格通道+`failed_attempts`+`sender_call_id`/`receiver_task_id`）/ `get_records`（60+ 宿主值对象、`value_type`/`arg_types`/`argObjs`/`argBuffers`、`object_lineage`、`context_state`、`draw_sequence_id`、`rejected_reason`/`exception_detail`）/ `get_blob`（解码 `blobs/*.bin`）/ `get_canvas_sequences`（Canvas 2D / WebGL / WebAudio 读回序列）/ `get_decision_probe`（决策前宿主+Worker 读取窗口）/ `get_wasm`。
+- **受控降级分支采证**：`browser_navigate(preload_script=...)` 通过 CDP `Page.addScriptToEvaluateOnNewDocument` 在页面脚本运行前注入受控前序脚本（用于主动触发降级/交互分支采集决策路径，**严禁将 `preload_script` 或浏览器自动化用于最终交付**）。
 
 **边界约束**：
 - 使用任何 trace（无论是当轮新采还是历史目录）前，必须核对其与当前目标页面、账号/会话状态、资源版本、触发动作是否匹配。

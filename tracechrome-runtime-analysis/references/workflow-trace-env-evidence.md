@@ -6,19 +6,24 @@
 
 ## 阶段 4.0：从 TraceChrome 抽取检测证据链
 
-修改 `code.js` 前，先基于 TraceChrome MCP 抽取目标链路实际触达的检测面，形成结构化证据记录（写入 `补环境进展清单.md`），避免凭空臆测：
+修改 `code.js` 前，先基于 TraceChrome MCP（`v0.5.0` 32 工具）抽取目标链路实际触达的检测面，形成结构化证据记录（写入 `补环境进展清单.md`），避免凭空臆测或手工重放：
 
-- **DOM/BOM 直接读写、方法调用、对象展开、CSS 拦截器**：
-  `get_records(log="domtrace", filters={"pid": <pid>, "origin_call_id": <call_id>}, mode="raw")`（或按 `interface` / `member` 过滤）。
-  - 注意：`Location`、`DOMRect`、`TextMetrics`、`RTCIceCandidate`、`PerformanceEntry`、`Screen`、`ValidityState` 等值语义宿主对象已在 `run.jsonl` 的 `value` 中直接展开；`NodeList`、`HTMLCollection`、`DOMTokenList`、`CSSRuleList`、`StyleSheetList` 等已带 `entriesSnapshot`。
-- **反射面检测（`getOwnPropertyDescriptor` / `getPrototypeOf` / `ownKeys`）**：
-  `get_records(log="jscall", filters={"pid": <pid>, "type": ["reflect"]}, mode="raw")`
-- **被吞掉的探测异常**：
-  `get_records(log="jscall", filters={"pid": <pid>, "type": ["exception_throw"]}, mode="raw")`
-- **动态脚本求值与返回值**：
-  `get_records(log="jscall", filters={"pid": <pid>, "type": ["eval_call"]}, mode="raw")`
-- **同轮状态与熵源**：
-  分别查 `log="cookie"`、`log="storage"`（含 `storageOps` 与 `origin_call_id`）、`log="event"`、`log="entropy"`（`Date.now` / `performance.now` / `Math.random` / `crypto.getRandomValues`）。
+- **Realm + Worker 全量宿主 API 调用面**：
+  先调用 `get_api_footprint(include_workers_of="<pid>:<context_id>", limit_per_realm=200)`（超限时用 `cursor` 翻页），一次性掌握目标 iframe/window 及其名下所有 Worker 实例（按独立 `worker_instance_id` 区分）的完整宿主 API 读取与失败异常统计（`failed`/`sample_exception`）。
+- **DOM/BOM 直接读写、方法调用、对象血缘与入/出参类型**：
+  `get_records(log="domtrace", filters={"pid": <pid>, "origin_call_id": <call_id>}, mode="raw")`（或按 `interface` / `member` / `realm_kind` / `where` 过滤；`compact` 模式现已保留 `<512B` 小对象如 8 字段 `DOMRect` 不截断）。
+  - **60+ 宿主值对象与集合自动展开**：`ImageData`（含 `width`/`height`/`colorSpace`/`pixelFormat` 及像素 `bufferSummary`+`full_ref`）、`TextMetrics`（12 字段）、`DOMRect`、`GPUSupportedLimits`（31 项限值）、`GPUAdapter`/`GPUAdapterInfo`、`AudioBuffer`/`AudioDestinationNode`/`AudioParam`/`AnalyserNode`、`FontFace`、`RTCIceCandidate`、`Location`/`URL`、`PerformanceEntry*`/`PerformanceTiming`、`Screen`/`ScreenDetailed`、`NavigatorUAData`、`MemoryInfo`、`CryptoKey`/`CryptoKeyPair`、细粒度 DOM 事件等均直接展开，集合如 `DOMRectList`/`RTCStatsReport`/`FormData`/`NodeList` 自动带 `entriesSnapshot`。
+  - **入/出参类型与对象血缘**：每条记录均带精确 `value_type`、`arg_types`、`argObjs` 与 `argBuffers`（含 `gl.readPixels` / `crypto.getRandomValues` / `AudioBuffer.copyFromChannel` / `OPFS.read` 原地出参结果），`get_records` 自动回填 **`object_lineage`**（如 `CSSStyleDeclaration` 的 `target_element_id`、`FontFace.load` settle 的构造字体名、`MediaQueryList` 的查询串）、**`context_state`**（`measureText`/`fillText` 当时的 `font`/`fillStyle`）与 **`draw_sequence_id`**。
+- **二进制像素/音频/摘要真值（禁止盲猜或手工重放）**：
+  对带 `bufferSummary.full_ref` 的 `ImageData`、`AudioBuffer.getChannelData`、`SubtleCrypto.digest`、`gl.readPixels`、`crypto.getRandomValues` 等记录，直接调用 `get_blob(full_ref="blobs/...", format="typed"|"summary"|"hex", dtype="float16"|"float32"|"uint8clamped"|...)` 拿真实字节与统计；需按绘制/渲染批次重放或对照时调用 `get_canvas_sequences(kind="all"|"canvas2d"|"webgl"|"webaudio", include_ops=true)`。
+- **Promise 结果与异常文案指纹**：
+  查 `get_records(log="domtrace", filters={"type": ["promise_settle"]}, mode="raw")` 直接拿到 `call_seq`、`promise_id`、`resolved_value`、`rejected_reason: {name, message, code}` 及 `object_lineage`；同步抛错直接看 `exception_detail: {name, message, code}`；被 `try/catch` 吞掉的探测异常优先用 `get_exceptions(pid=<pid>, dedupe=true)`。
+- **决策分支对比（为何 Node 与浏览器走不同分支）**：
+  调用 `get_decision_probe(member="postMessage", text="<分支关键字>", include_workers=true)` 查看决策前 N 条同 Realm 及其 Worker 的宿主读取摘要，再对决策 `origin_call_id` 调 `get_call_detail(pid=<pid>, call_id=<id>, direction="ancestors")` 沿调用栈向上定位真实决策函数。
+- **反射面检测（`getOwnPropertyDescriptor` / `getPrototypeOf` / `ownKeys`）与动态求值**：
+  `get_records(log="jscall", filters={"pid": <pid>, "type": ["reflect", "eval_call"]}, mode="raw")`
+- **同轮状态、跨 Realm 消息与熵源**：
+  分别查 `get_records(log="cookie"|"storage", mode="timeline")`、`get_messages(pid=<pid>)`、`get_records(log="entropy", mode="raw")` 与 `get_wasm()`。
 
 每条关键证据至少明确：
 - `evidence_id`、`trace_channel`（`domtrace|jscall|cookie|storage|event|entropy|wasm`）、`pid`、`seq`/`origin_call_id`

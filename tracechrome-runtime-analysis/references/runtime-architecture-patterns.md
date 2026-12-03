@@ -9,8 +9,8 @@
 ## 一、多段 WAF 挑战 + 嵌套跨域 iframe
 典型形态：Cloudflare 5s / Turnstile、DataDome interstitial / captcha 等。
 
-- **采集配置**：必须使用 `browser_start(trace_profile="full", headless=false)` 保留 Apple Metal 硬件 GPU 与 `navigator.webdriver === false`；配合 `wait_for(condition={"min_flow_count": 8, "trace_idle_ms": 3000})` 与 `browser_stop()` 确保全链落盘。
-- **Site Isolation 多 PID 盲区**：主挑战页（业务域）与嵌套验证 iframe（如 `challenges.cloudflare.com`）通常分属**不同 renderer PID**。必须先看 `get_summary().jscall.pid_set`，再按 `get_http_flows` 的 `origin_pid` / `origin_call_id` 分别追溯主页面与 iframe 调用树，严禁只看主进程就误判漏采。
+- **采集配置**：必须使用 `browser_start(trace_profile="full", headless=false)` 保留 Apple Metal 硬件 GPU 与 `navigator.webdriver === false`；配合 `wait_for(condition={"total_flow_count": 8, "trace_idle_ms": 3000})` 与 `browser_stop()` 确保全链落盘。若浏览器自动通过而 Node 稳定进入交互分支，可用 `browser_navigate(url=..., preload_script="...")` 注入受控降级脚本主动采集交互分支，并用 `get_decision_probe` + `get_call_detail(direction="ancestors")` 定位真实决策读取面与决策函数。
+- **Site Isolation 多 PID 与共享 PID Worker 盲区**：主挑战页、嵌套验证 iframe 与 Blob Worker 可能分属不同 PID 或共享同一 PID。先看 `get_summary()` 的 `realms` 与 `worker_instances`（含 `worker_instance_id`、`creator_realm_id`、`terminated_before_init`），查 API 调用面时用 `get_api_footprint(include_workers_of="<pid>:<context_id>")` 将创建者及其全部 Worker 读取合并排查，查跨 Realm 通信用 `get_messages()`（严格通道匹配 + `failed_attempts` 隔离），查 HTTP 流注意区分执行 Realm 与 `creator_realm_kind`。
 - **热循环防爆**：高度混淆的挑战 VM 极易产生百万级循环。首轮保持默认 `MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT="320"`（顶层根调用永不折叠、内部 DOM/HTTP/异常副作用零丢失）；仅当 `call_aggregate` 指向特定关键函数需深看时，复采设 `"5000"`，避免轻易设 `"0"` 触发 512MB 熔断。
 - **压缩与空白混淆**：遇到 `Content-Encoding: zstd`（`get_request_detail` 自动解压 `gzip`/`br`/`deflate`，不自动解 `zstd`）时用 Python `zstandard` 解压 `http_packet/bodies/` 原始文件，切勿误判为密文；读超长空格填充脚本用 `get_script_source(..., trim_leading_whitespace=true)`。
 - **多层验收口径**：拿到内部 token 或 `cf_clearance` / `datadome` cookie **都不等于业务通过**；必须使用同 UA、同代理/出口 IP、同 TLS/HTTP2 指纹回打原业务 URL 返回真实业务内容。
@@ -32,7 +32,7 @@
 
 - **先查前置初始化握手**：很多签名依赖前置算法下发、临时 token、Cookie 或 `localStorage` 种子；先用 `get_http_flows` 拉全同会话前置请求与 `storage`/`cookie` 变更，不要孤立扣单个签名函数。
 - **以请求发起点逆推**：直接由目标 API 的 `origin_pid` + `origin_call_id` 调 `get_call_detail` / `get_call_tree` 找到真实签名入口与入参，再结合 `assets/rtproxy.js` 的 `proxylog.jsonl` 暴露缺失宿主对象。
-- **防篡改自检高发点**：重点留意 `Function.prototype.toString`（必须用 `rtproxy.js` 的 WeakMap 版 `fun_to_native`）、`Object.getOwnPropertyDescriptor`、原型链 `instanceof`、`Error.stack` 格式、`typeof document.all`、`CSSStyleDeclaration` 与 Canvas/WebGL/Audio 返回值形态。
+- **防篡改自检与指纹真值直取**：重点留意 `Function.prototype.toString`（必须用 `rtproxy.js` 的 WeakMap 版 `fun_to_native`）、`Object.getOwnPropertyDescriptor`、原型链 `instanceof`、`Error.stack` 与异常文案（直接看 `exception_detail`/`rejected_reason` 的 `{name, message, code}`）、`typeof document.all`、`CSSStyleDeclaration`（`object_lineage.target_element_id`）、`measureText`（`context_state`）以及 Canvas/WebGL/WebAudio/Crypto 完整样本（直接用 `get_blob` 与 `get_canvas_sequences` 取真值，无需手工重放）。
 
 ---
 

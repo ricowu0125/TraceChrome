@@ -48,17 +48,18 @@
     "headless": false
   })
   ```
-- **需要交互动作触发**（如点击登录、翻页、触发验证码）：可在 `browser_navigate` / `eval_js` 触发动作或由用户在可见窗口完成交互，配合 `wait_for(condition={"min_flow_count": ..., "trace_idle_ms": 2000})` 等待落盘，完成后调用 `browser_stop()` 确保内核 `atexit` 冲刷全部日志。
+- **需要交互动作触发**（如点击登录、翻页、触发验证码）：可在 `browser_navigate` / `eval_js` 触发动作或由用户在可见窗口完成交互，配合 `wait_for(condition={"total_flow_count": ..., "trace_idle_ms": 2000})` 等待落盘，完成后调用 `browser_stop()` 确保内核 `atexit` 冲刷全部日志。
+- **需要主动触发降级/交互分支采证**（如真实浏览器自动 `complete` 而本地 Node 进入 `interactiveBegin`）：先 `browser_start(trace_profile="full", headless=false)`（不传 `url` 停留在 `about:blank`），再通过 `browser_navigate(url=..., preload_script="...")` 在页面脚本执行前注入受控宿主降级脚本触发交互分支，随后用 `get_decision_probe` 与 `get_call_detail(direction="ancestors")` 定位真实决策分支。
 - **高频 VM 函数需加深采样**：仅在已有 `call_aggregate` 证明需要看第 321 次以后明细时，定向在 `extra_env` 中调高 `MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT`（如 `"5000"` 或 `"0"`）补采，不做无目的重采。
 
 ### 2.2 还原请求链与定位生成位置
-1. 调用 `get_summary(log="all")` 确认各进程 PID 与全通道日志完整性（`invalid_lines === 0`）。
-2. 调用 `get_http_flows(filters=...)` 与 `get_request_detail(request_key=...)` 梳理：
+1. 调用 `get_summary(log="all")` 确认各进程 PID、`realms`（`window`/`iframe`/`worker`）、`worker_instances`（含 `terminated_before_init` 等生命周期状态）、`http_packet` 汇总与日志完整性（`invalid_lines === 0`）。
+2. 调用 `get_http_flows(filters=...)`（注意区分执行 Realm `realm_kind` 与 `creator_realm_kind`）与 `get_request_detail(request_key=..., body="text"|"save")` 梳理：
    - 前置预热请求、挑战/题面请求、目标业务请求；
    - 完整请求面（URL、Method、Query、Header、Cookie、Body、Content-Type、Set-Cookie、响应自动解压文本 `decompressedText`）；
    - 目标请求的发起进程 `origin_pid` 与 `origin_call_id`。
-3. 调用 `get_call_detail(pid=origin_pid, call_id=origin_call_id, source_context_lines=10)` 与 `get_call_tree(pid=origin_pid, root_call_id=origin_call_id)` 追溯参数/加密体/token 生成函数、脚本来源（`script_*.js` 或 `eval_*.js`）、入参与异步链。
-4. 如涉及 Cookie/Storage/Event/Wasm/Entropy 依赖，使用 `get_records(log=..., filters={"pid": origin_pid}, mode="raw")` 与 `get_wasm()` 核对读写时序。
+3. 先用 `list_scripts()` 与 `get_api_footprint(include_workers_of=...)` 摸清脚本 `1→N` 实例归属与目标 Realm（含其名下 Worker）的宿主 API 调用面，再调用 `get_call_detail(pid=origin_pid, call_id=origin_call_id, direction="both", source_context_lines=10)` 与 `get_call_tree(pid=origin_pid, root_call_id=origin_call_id)` 追溯参数/加密体/token 生成函数、祖先决策栈、脚本来源（`get_script_source` 支持 `byte_range`/`around_col`）与异步链。
+4. 如涉及跨 Realm 消息、异常探测或 Cookie/Storage/Event/Wasm/Entropy 依赖，优先使用 `get_messages()`、`get_exceptions(dedupe=true)`、`get_records(log="cookie"|"storage", mode="timeline")`、`get_records(log=..., filters={"pid": origin_pid}, mode="raw")` 与 `get_wasm()` 核对读写时序。
 
 ---
 
