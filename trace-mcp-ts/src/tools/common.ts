@@ -69,24 +69,37 @@ export function truncateText(s: unknown, n = COMPACT_VALUE_MAX): unknown {
 }
 
 export function compactRecord(
-  rec: Record<string, any>, file?: string | null, offset?: number | null,
+  rec: Record<string, any>,
+  file?: string | null,
+  offset?: number | null,
+  maxBytesPerField?: number | null,
 ): Record<string, any> {
   /** compact 模式：stack 折叠 top-1；小对象(<512B，如 DOMRect/TextMetrics/Error/ImageData)不截断，
-   * 字符串超过 80 字符截断；保留 value_type/arg_types/argObjs/bufferSummary/rejected_reason/exception_detail。 */
+   * 字符串超过 80 字符截断；若显式传入 maxBytesPerField === 0 则禁用值截断，
+   * 传入正数则按该上限截断。保留 value_type/arg_types/argObjs/bufferSummary/rejected_reason/exception_detail。 */
   const out = { ...rec };
   const stack = out["stack"];
   if (Array.isArray(stack) && stack.length > 0) {
     out["stack"] = [stack[0]];
   }
-  for (const k of ["value", "valueObj", "oldValue", "newValue", "raw", "rawHead"]) {
-    if (k in out) {
-      const v = out[k];
-      if (typeof v === "string") {
-        out[k] = truncateText(v);
-      } else if (v !== null && typeof v === "object") {
-        const s = JSON.stringify(v);
-        if (s.length > COMPACT_OBJECT_MAX) {
-          out[k] = truncateText(s, COMPACT_OBJECT_MAX);
+  const noTrunc = maxBytesPerField === 0;
+  const strCap = typeof maxBytesPerField === "number" && maxBytesPerField > 0
+    ? maxBytesPerField
+    : COMPACT_VALUE_MAX;
+  const objCap = typeof maxBytesPerField === "number" && maxBytesPerField > 0
+    ? maxBytesPerField
+    : COMPACT_OBJECT_MAX;
+  if (!noTrunc) {
+    for (const k of ["value", "valueObj", "oldValue", "newValue", "raw", "rawHead"]) {
+      if (k in out) {
+        const v = out[k];
+        if (typeof v === "string") {
+          out[k] = truncateText(v, strCap);
+        } else if (v !== null && typeof v === "object") {
+          const s = JSON.stringify(v);
+          if (s.length > objCap) {
+            out[k] = truncateText(s, objCap);
+          }
         }
       }
     }
@@ -161,9 +174,9 @@ export function resolveDotPath(obj: Record<string, any>, dotPath: string): DotPa
     if (cur === null) return { value: null, status: i === parts.length ? "null" : "missing" };
     if (cur === undefined) return { value: undefined, status: "missing" };
     if (typeof cur === "string") {
-      // Only parse when traversing deeper into an allowed JSON-carrying field
+      // Only parse when traversing deeper into an allowed JSON-carrying field or numeric array element
       const prevKey = i > 0 ? parts[i - 1] : "";
-      if (JSON_STRING_CANDIDATE_FIELDS.has(prevKey) || i === 1) {
+      if (JSON_STRING_CANDIDATE_FIELDS.has(prevKey) || i === 1 || /^\d+$/.test(prevKey)) {
         const res = parseAllowedJsonValue(cur);
         if (res.status === "invalid_json") return { value: undefined, status: "invalid_json" };
         if (res.status === "parsed_json" && res.parsed !== null && typeof res.parsed === "object") {
@@ -232,7 +245,20 @@ export function matchWhere(
     const val = getByDotPath(item, key);
     if (cond !== null && typeof cond === "object" && !Array.isArray(cond)) {
       if ("contains" in cond) {
-        if (!String(val ?? "").includes(String(cond.contains))) return false;
+        const hay = val !== null && typeof val === "object"
+          ? JSON.stringify(val)
+          : String(val ?? "");
+        if (!hay.includes(String(cond.contains))) return false;
+      }
+      if ("regex" in cond) {
+        const hay = val !== null && typeof val === "object"
+          ? JSON.stringify(val)
+          : String(val ?? "");
+        try {
+          if (!new RegExp(String(cond.regex)).test(hay)) return false;
+        } catch {
+          return false;
+        }
       }
       if ("in" in cond && Array.isArray(cond.in)) {
         if (!cond.in.includes(val)) return false;
@@ -245,6 +271,12 @@ export function matchWhere(
       }
       if ("lte" in cond) {
         if (typeof val !== "number" || val > Number(cond.lte)) return false;
+      }
+      if ("gt" in cond) {
+        if (typeof val !== "number" || val <= Number(cond.gt)) return false;
+      }
+      if ("lt" in cond) {
+        if (typeof val !== "number" || val >= Number(cond.lt)) return false;
       }
       if ("eq" in cond) {
         if (val !== cond.eq) return false;
@@ -266,41 +298,68 @@ export function applyWhere<T extends Record<string, any>>(
   return items.filter((item) => matchWhere(item, where));
 }
 
+function deleteByDotPath(target: Record<string, any>, dotPath: string): void {
+  if (!dotPath.includes(".")) {
+    delete target[dotPath];
+    return;
+  }
+  const parts = dotPath.split(".");
+  let cur: any = target;
+  for (let i = 0; i < parts.length - 1; i++) {
+    if (typeof cur !== "object" || cur === null) return;
+    cur = cur[parts[i]];
+  }
+  if (typeof cur === "object" && cur !== null) {
+    delete cur[parts[parts.length - 1]];
+  }
+}
+
 export function projectObject(
   obj: Record<string, any>,
   fields?: string[] | null,
   maxBytesPerField?: number | null,
+  excludeFields?: string[] | null,
 ): Record<string, any> {
   const cap = typeof maxBytesPerField === "number" && maxBytesPerField > 0 ? maxBytesPerField : 0;
+  const hasExclude = Array.isArray(excludeFields) && excludeFields.length > 0;
+  let out: Record<string, any>;
   if (Array.isArray(fields) && fields.length > 0) {
-    const out: Record<string, any> = {};
+    out = {};
     for (const f of fields) {
       const v = getByDotPath(obj, f);
       if (v !== undefined) {
         setByDotPath(out, f, cap > 0 ? clampFieldValue(v, cap) : v);
       }
     }
-    return out;
-  }
-  if (cap > 0) {
-    const out: Record<string, any> = {};
+  } else if (cap > 0) {
+    out = {};
     for (const [k, v] of Object.entries(obj)) {
       out[k] = clampFieldValue(v, cap);
     }
-    return out;
+  } else if (hasExclude) {
+    out = { ...obj };
+  } else {
+    return obj;
   }
-  return obj;
+  if (hasExclude) {
+    for (const ef of excludeFields!) {
+      deleteByDotPath(out, ef);
+    }
+  }
+  return out;
 }
 
 export function projectItems(
   items: Array<Record<string, any>>,
   fields?: string[] | null,
   maxBytesPerField?: number | null,
+  excludeFields?: string[] | null,
 ): Array<Record<string, any>> {
   const hasFields = Array.isArray(fields) && fields.length > 0;
   const hasCap = typeof maxBytesPerField === "number" && maxBytesPerField > 0;
-  if (!hasFields && !hasCap) return items;
-  return items.map((it) => projectObject(it, fields, maxBytesPerField));
+  const hasExclude = Array.isArray(excludeFields) && excludeFields.length > 0;
+  if (!hasFields && !hasCap && !hasExclude) return items;
+  return items.map((it) => projectObject(it, fields, maxBytesPerField, excludeFields));
 }
 
 // ---------------------------------------------------------------- P0-3 & P2-5: Budget & Overflow Hints

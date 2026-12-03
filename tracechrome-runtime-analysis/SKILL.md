@@ -4,8 +4,8 @@ description: >-
   面向 Web 安全研究与浏览器运行时分析的技术技能（TraceChrome MCP + Node 宿主兼容闭环）。
   用于分析客户端脚本执行链、请求签名与设备遥测参数（如 h5st、a_bogus、sensor_data 等）、
   各类前端人机校验交互流、组合校验与签名链、登录态协议流以及 WebSocket 长连接协议。
-  通过 TraceChrome MCP 32 个工具（browser_start/browser_navigate[preload_script]/wait_for/get_summary/get_api_footprint/list_scripts/get_call_tree/get_call_detail[ancestors]/get_http_flows/get_request_detail/get_records/get_blob/get_canvas_sequences/get_decision_probe/get_messages/get_exceptions/get_wasm）
-  采集并分析真实 Chromium 浏览器内核执行证据（含 60+ 宿主值对象展开、精确入/出参类型、TypedArray/Float16/Float32 数值解码与 blobs/ 内容寻址落盘、Error/DOMException 完整文案、通用对象血缘与 Promise 全生命周期），再在本地 Node 沙箱中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 原生 toString 保护）
+  通过 TraceChrome MCP 34 个工具（browser_start/browser_navigate[preload_script]/wait_for/get_summary/get_api_footprint/list_scripts/get_call_tree/get_call_detail[ancestors,include_exceptions]/get_calls_by_func/search_all/get_http_flows/get_request_detail/get_records/get_blob/get_canvas_sequences/get_decision_probe/get_messages/get_exceptions/get_wasm）
+  采集并分析真实 Chromium 浏览器内核执行证据（含异步双缓冲 jscall 落盘与抽样/背压自降级、Promise .then() 异步血缘关联、60+ 宿主值对象展开、精确入/出参类型、TypedArray/Float16/Float32 数值解码与 blobs/ 内容寻址落盘、Error/DOMException 完整文案、通用对象血缘与流式 GB 级日志检索），再在本地 Node 沙箱中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 原生 toString 保护）
   迭代收敛到可独立验证的 code.js（或 runtime/*.code.js）、test.py、param_info.md 与 补环境进展清单.md。
 ---
 
@@ -56,13 +56,13 @@ description: >-
 ## 二、工具分工与 TraceChrome MCP 取证准则
 
 ```text
-TraceChrome MCP（v0.5.0，32 个工具，Chromium 149 内核级无侵入取证）
-  ├─ 采集控制：browser_start / browser_navigate（支持 preload_script 受控降级注入）/ eval_js / wait_for（total_flow_count/new_flow_count）/ set_trace_config / browser_stop
-  ├─ 网络报文：get_http_flows（分离执行 Realm 与创建者 Realm + fields/where）/ get_request_detail（body: text|base64|none|save）/ get_websocket_handshakes / get_websocket_frames
-  ├─ 调用与源码：get_summary（含 http_packet、realms、worker_instances）/ get_call_tree（支持 roots_only）/ get_call_detail（支持 direction: children|ancestors|both 与 root scheduled_by）/ get_func_dict / list_scripts（1→N 源码溯源）/ get_script_source（支持 byte_range & around_col）
-  ├─ 高阶聚合与取证：get_api_footprint（支持 include_workers_of、独立 worker_instance_id、cursor 真分页）/ get_roots / get_root_causes / get_exceptions（签名去重）/ diff_sessions / get_messages（严格通道+eventId 去重+failed_attempts+sender_call_id/receiver_task_id）/ snapshot_scripts
-  ├─ 二进制与状态机专查：get_blob（解码 blobs/*.bin：float16/float32/uint8clamped 等 12 dtype + hex/base64）/ get_canvas_sequences（Canvas 2D / WebGL / WebAudio 读回序列分组）/ get_decision_probe（决策前同 Realm+Worker 宿主读取窗口）
-  └─ 全通道真值：get_records（mode: compact[<512B 对象不截断]|raw|aggregate|timeline + object_lineage + context_state + draw_sequence_id + value_type/arg_types/argObjs/argBuffers/rejected_reason/exception_detail）+ get_wasm
+TraceChrome MCP（v0.6.0，34 个工具，Chromium 149 内核级异步无阻塞取证；默认有头模式，日志默认落盘 ~/Downloads/TraceChromeLog/）
+  ├─ 采集控制：browser_start（多 Agent 并发隔离、默认 headless=false，支持 MOZ_DOM_JSCALL_ASYNC/SAMPLE_EVERY/TRACE_STACK_DEPTH）/ browser_navigate（preload_script）/ eval_js / wait_for / set_trace_config / browser_stop
+  ├─ 网络报文：get_http_flows（支持 url_regex + Realm 分离 + fields/where）/ get_request_detail（body: text|base64|none|save + encrypted_body 自动识别）/ get_websocket_handshakes / get_websocket_frames
+  ├─ 调用与源码：get_summary（流式 O(1) 内存 + 侧车缓存 + degraded 标记）/ get_call_tree（roots_only）/ get_call_detail（ancestors 简写 + include_exceptions）/ get_calls_by_func（按 func_id 查全部调用与聚合）/ get_func_dict / list_scripts（parent_document_url/context_id/trigger_func_id）/ get_script_source（byte_range & around_col）
+  ├─ 高阶聚合与跨日志检索：get_api_footprint（include_workers_of + cursor）/ search_all（7 类日志跨文件流式正则检索 + export_path 导出）/ get_roots / get_root_causes / get_exceptions / diff_sessions / get_messages（data_event/channel/direction/include_payload/max_preview_bytes）/ snapshot_scripts
+  ├─ 二进制与状态机专查：get_blob（list/min_nonzero/verify_sha256 + 12 dtype 解码）/ get_canvas_sequences（Canvas 2D / WebGL / WebAudio 读回序列）/ get_decision_probe（默认 detail=summary 不溢出 + exclude + args_path/args_equals + after_window_size）
+  └─ 全通道真值：get_records（流式 + seq 字节索引跳转 + interfaces/members/exclude_interfaces/通配符/until_seq/worker_instance_id/exception_name/stack_func/stack_col/exclude_fields/max_bytes_per_field=0 不截断 + Promise registered_by_call_id/async_origin_call_id）+ get_wasm
 
 本地 Node 补环境观察层（assets/rtproxy.js）
   └─ rtwatch（轻量宿主 Proxy）+ rt_log + proxylog.jsonl（每次启动覆盖、递增 seq）+ WeakMap fun_to_native

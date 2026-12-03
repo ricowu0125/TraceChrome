@@ -2,6 +2,7 @@
  * get_call_tree/get_call_detail/get_func_dict —— Python 版 1:1 移植。 */
 import * as fs from "fs";
 import * as path from "path";
+import * as crypto from "crypto";
 import * as jsonlDec from "../decoders/jsonl";
 import { FuncDict, findScriptFile } from "../decoders/dict";
 import { loadFile, pairSlots } from "../decoders/jsct";
@@ -9,10 +10,10 @@ import * as ct from "../decoders/calltree";
 import * as hp from "../decoders/httpacket";
 import { loadContextRegistry, enrichRecordWithRealm, streamLines } from "../decoders/context";
 import type { Session } from "../session";
-import { Tailer, collectLogFiles, pidFromFilename, globSync } from "../tailer";
+import { collectLogFiles, pidFromFilename, globSync } from "../tailer";
 import {
   ToolError, clampLimit, compactRecord, decodeCursor, encodeCursor,
-  makeResult, tool, byteLength, TOOLS, applyWhere, projectItems, matchWhere, truncateText,
+  makeResult, tool, TOOLS, applyWhere, projectItems, matchWhere, truncateText,
   resolveDotPath, parseAllowedJsonValue,
 } from "./common";
 import { getMgr, sessionOf } from "./control";
@@ -34,12 +35,149 @@ function logPaths(s: Session, log: string): string[] {
   return collectLogFiles(s.trace_root, log);
 }
 
+interface CachedFileSummary {
+  size: number;
+  mtimeMs: number;
+  lines: number;
+  invalid_lines: number;
+  type_histogram: Record<string, number>;
+  pid_set: number[];
+  ts_range: [number, number] | null;
+  last_seq: number | null;
+  degraded: boolean;
+  degraded_reasons: string[];
+  call_stats?: {
+    total_calls: number;
+    root_calls: number;
+    exceptions: number;
+    slowest: Rec[];
+  };
+}
+
+function writeJsonAtomic(filePath: string, data: unknown): void {
+  const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
+  try {
+    fs.writeFileSync(tmp, JSON.stringify(data), "utf8");
+    fs.renameSync(tmp, filePath);
+  } catch {
+    try { fs.unlinkSync(tmp); } catch { /* ignore */ }
+  }
+}
+
+function summarizeFileStreamingCached(
+  traceRoot: string,
+  filePath: string,
+  isJscall: boolean,
+  cacheObj: Record<string, CachedFileSummary>,
+): { summary: CachedFileSummary; dirty: boolean } {
+  const st = fs.statSync(filePath);
+  const key = relPath(filePath, traceRoot);
+  const prev = cacheObj[key];
+  if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs &&
+      (!isJscall || prev.call_stats !== undefined)) {
+    return { summary: prev, dirty: false };
+  }
+
+  let lines = 0;
+  let invalid = 0;
+  const hist: Record<string, number> = {};
+  const pids = new Set<number>();
+  let tsMin: number | null = null;
+  let tsMax: number | null = null;
+  let lastSeq: number | null = null;
+  let degraded = false;
+  const degradedReasons = new Set<string>();
+
+  let totalCalls = 0;
+  let rootCalls = 0;
+  let exceptions = 0;
+  const slowest: Array<{ dur: number; rec: Rec }> = [];
+
+  const filePid = pidFromFilename(filePath, isJscall ? "jscall" : "domtrace");
+  if (filePid !== null) pids.add(filePid);
+
+  streamLines(filePath, (line) => {
+    lines += 1;
+    let rec: Rec | null = null;
+    try {
+      const parsed = JSON.parse(line);
+      if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+        rec = parsed as Rec;
+      }
+    } catch {
+      rec = null;
+    }
+    if (!rec) {
+      invalid += 1;
+      return;
+    }
+    const t = String(rec["type"] || "unknown");
+    hist[t] = (hist[t] || 0) + 1;
+    if (t === "jscall_degraded" || t === "jscall_overflow") {
+      degraded = true;
+      degradedReasons.add(String(rec["reason"] || t));
+    }
+    if (typeof rec["pid"] === "number") pids.add(rec["pid"]);
+    if (typeof rec["ts"] === "number") {
+      if (tsMin === null || rec["ts"] < tsMin) tsMin = rec["ts"];
+      if (tsMax === null || rec["ts"] > tsMax) tsMax = rec["ts"];
+    }
+    if (typeof rec["seq"] === "number") {
+      if (lastSeq === null || rec["seq"] > lastSeq) lastSeq = rec["seq"];
+    }
+    if (isJscall && t === "call") {
+      totalCalls += 1;
+      if (!rec["origin_call_id"]) rootCalls += 1;
+      if (rec["exception"]) exceptions += 1;
+      const dur = typeof rec["duration_us"] === "number" ? rec["duration_us"] : 0;
+      if (slowest.length < 5 || dur > slowest[slowest.length - 1].dur) {
+        slowest.push({
+          dur,
+          rec: {
+            call_id: rec["seq"],
+            func_id: rec["func_id"],
+            duration_us: dur,
+            kind: rec["kind"],
+            pid: rec["pid"],
+          },
+        });
+        slowest.sort((a, b) => b.dur - a.dur);
+        if (slowest.length > 5) slowest.length = 5;
+      }
+    }
+  });
+
+  const summary: CachedFileSummary = {
+    size: st.size,
+    mtimeMs: st.mtimeMs,
+    lines,
+    invalid_lines: invalid,
+    type_histogram: hist,
+    pid_set: [...pids].sort((a, b) => a - b),
+    ts_range: tsMin !== null && tsMax !== null ? [tsMin, tsMax] : null,
+    last_seq: lastSeq,
+    degraded,
+    degraded_reasons: [...degradedReasons],
+    ...(isJscall ? {
+      call_stats: {
+        total_calls: totalCalls,
+        root_calls: rootCalls,
+        exceptions,
+        slowest: slowest.map((x) => x.rec),
+      },
+    } : {}),
+  };
+  cacheObj[key] = summary;
+  return { summary, dirty: true };
+}
+
 tool(
   "get_summary",
   "Summary of all trace logs in the session trace_root (including http_packet " +
-  "network summary and detected realms): lines/bytes/type histogram/pid set/" +
-  "ts range/last_seq + call stats + file list. Small-output-first workflow: " +
-  "ALWAYS call get_summary first -> then get_api_footprint / get_records(mode='aggregate') / list_scripts -> single detail.",
+  "network summary, detected realms, and degraded/overflow indicators): streaming " +
+  "O(1)-memory scan with sidecar cache (_mcp_summary_cache.json) for instant repeat " +
+  "calls even on GB-scale logs. Small-output-first workflow: ALWAYS call get_summary " +
+  "first -> then get_api_footprint / get_records(mode='aggregate') / list_scripts -> single detail.",
   {
     type: "object",
     properties: {
@@ -56,6 +194,18 @@ tool(
   const logs: Rec = {};
   const want = args["log"] !== undefined && args["log"] !== null ? args["log"] : "all";
   const names = want === "all" ? LOG_NAMES : [want];
+  const cachePath = path.join(s.trace_root, "_mcp_summary_cache.json");
+  let summaryCache: Record<string, CachedFileSummary> = {};
+  try {
+    if (fs.existsSync(cachePath)) {
+      const parsed = JSON.parse(fs.readFileSync(cachePath, "utf8"));
+      if (parsed && typeof parsed === "object") summaryCache = parsed as Record<string, CachedFileSummary>;
+    }
+  } catch { /* ignore */ }
+  let cacheDirty = false;
+  let anyDegraded = false;
+  const allDegradedReasons = new Set<string>();
+
   for (const name of names) {
     if (name === "http_packet") {
       const hpSum = hp.summarizeHttpPackets(s.trace_root);
@@ -73,36 +223,51 @@ tool(
     let lastSeq: number | null = null;
     const files: Rec[] = [];
     let callsStats: Rec | null = null;
+    let logDegraded = false;
     for (const p of paths) {
-      const t = new Tailer(p);
-      const lines = t.snapshotLines();
-      const sub = jsonlDec.summarizeLines(lines, p);
-      const subBytes = jsonlDec.summaryBytes(lines);
+      let res: { summary: CachedFileSummary; dirty: boolean };
+      try {
+        res = summarizeFileStreamingCached(s.trace_root, p, name === "jscall", summaryCache);
+      } catch {
+        continue;
+      }
+      if (res.dirty) cacheDirty = true;
+      const sub = res.summary;
       totalLines += sub.lines;
-      totalBytes += subBytes;
+      totalBytes += sub.size;
       totalInvalid += sub.invalid_lines;
-      for (const [k, v] of sub.type_histogram) {
+      if (sub.degraded) {
+        logDegraded = true;
+        anyDegraded = true;
+        for (const r of sub.degraded_reasons) allDegradedReasons.add(r);
+      }
+      for (const [k, v] of Object.entries(sub.type_histogram)) {
         typeHist.set(k, (typeHist.get(k) || 0) + v);
       }
       const union = new Set([...pids, ...sub.pid_set]);
       pids = [...union].sort((a, b) => a - b);
       if (sub.ts_range) {
         tsRange = tsRange === null
-          ? sub.ts_range
+          ? [...sub.ts_range]
           : [Math.min(tsRange[0], sub.ts_range[0]), Math.max(tsRange[1], sub.ts_range[1])];
       }
       if (sub.last_seq !== null) {
         lastSeq = lastSeq === null ? sub.last_seq : Math.max(lastSeq, sub.last_seq);
       }
-      files.push({ path: p, bytes: subBytes, lines: sub.lines });
-      if (name === "jscall") {
-        const st = jsonlDec.callStatsFromLines(lines);
+      files.push({ path: p, bytes: sub.size, lines: sub.lines });
+      if (name === "jscall" && sub.call_stats) {
+        const st = sub.call_stats;
         if (callsStats === null) {
-          callsStats = st as unknown as Rec;
+          callsStats = {
+            total_calls: st.total_calls,
+            root_calls: st.root_calls,
+            exceptions: st.exceptions,
+            slowest: [...st.slowest],
+          };
         } else {
-          for (const k of ["total_calls", "root_calls", "exceptions"]) {
-            callsStats[k] = (callsStats[k] as number) + (st as any)[k];
-          }
+          callsStats["total_calls"] = (callsStats["total_calls"] as number) + st.total_calls;
+          callsStats["root_calls"] = (callsStats["root_calls"] as number) + st.root_calls;
+          callsStats["exceptions"] = (callsStats["exceptions"] as number) + st.exceptions;
           const mergedSlowest = [
             ...(callsStats["slowest"] as Rec[]), ...(st.slowest as Rec[]),
           ].sort((a, b) =>
@@ -123,13 +288,17 @@ tool(
       pid_set: pids,
       ts_range: tsRange,
       last_seq: lastSeq,
+      ...(logDegraded ? { degraded: true } : {}),
       files,
     };
     if (callsStats !== null) entry["call_stats"] = callsStats;
-    // JSCT 槽计数（完整树在 get_call_tree）
+    // JSCT 槽计数（大 .bin 文件 >16MB 直接 O(1) stat 推算槽数，防 OOM）
     const jsctInfo = name === "jscall" ? jsctInfoOf(s) : null;
     if (jsctInfo) entry["jsct"] = jsctInfo;
     logs[name] = entry;
+  }
+  if (cacheDirty) {
+    writeJsonAtomic(cachePath, summaryCache);
   }
   const ctxReg = loadContextRegistry(s.trace_root);
   const realms = ctxReg.realms.slice(0, 40).map((r) => ({
@@ -161,6 +330,7 @@ tool(
   return makeResult({
     session_id: s.session_id,
     trace_root: s.trace_root,
+    ...(anyDegraded ? { degraded: true, degraded_reasons: [...allDegradedReasons] } : {}),
     logs,
     ...(realms.length > 0 ? { realms } : {}),
     ...(workerInstances.length > 0 ? { worker_instances: workerInstances } : {}),
@@ -173,6 +343,21 @@ function jsctInfoOf(s: Session): Rec | null {
   const out: Rec = {};
   for (const p of globSync(path.join(d, "trace_jscall_process_*.bin")).sort()) {
     const pid = pidFromFilename(p.replace(".bin", ".jsonl"), "jscall");
+    let st: fs.Stats;
+    try {
+      st = fs.statSync(p);
+    } catch {
+      continue;
+    }
+    if (st.size > 16 * 1024 * 1024) {
+      out[String(pid)] = {
+        file: p,
+        bytes: st.size,
+        slots: Math.floor(Math.max(0, st.size - 16) / 16),
+        paired_skipped: "bin_gt_16mb",
+      };
+      continue;
+    }
     let slots;
     try {
       slots = loadFile(p).slots;
@@ -182,6 +367,7 @@ function jsctInfoOf(s: Session): Rec | null {
     const pairing = pairSlots(slots);
     out[String(pid)] = {
       file: p,
+      bytes: st.size,
       slots: slots.length,
       paired: pairing.paired.size,
       open_enters: pairing.openEnters.size,
@@ -193,12 +379,13 @@ function jsctInfoOf(s: Session): Rec | null {
 
 tool(
   "get_records",
-  "Paginated or aggregated drill-down into a trace log with filters and realm " +
-  "enrichment (execution_context_url/frame_url/realm_kind). Modes: " +
-  "'compact' (top-1 stack, 80-char values), 'raw' (full records), " +
-  "'aggregate' (server-side groupBy summary e.g. ['interface','member','type'] " +
-  "with count/firstSeq/lastSeq/sampleArgs/sampleValue), 'timeline' (chronological " +
-  "cookie/storage lifecycle linked to HTTP requests). Supports fields/where/max_bytes_per_field.",
+  "Paginated or aggregated drill-down into a trace log with streaming O(1)-memory " +
+  "scan, lazy byte-offset seq index for fast since_seq seeking on GB-scale files, " +
+  "and realm enrichment (execution_context_url/frame_url/realm_kind). Modes: " +
+  "'compact' (top-1 stack, 80-char values unless max_bytes_per_field=0), 'raw' (full records), " +
+  "'aggregate' (server-side groupBy summary), 'timeline' (chronological cookie/storage lifecycle). " +
+  "Supports interfaces/members/exclude_interfaces/wildcard interface/since_seq/until_seq/" +
+  "worker_instance_id/exception_name/stack_func/stack_col_gte/stack_col_lte/fields/exclude_fields/where/max_bytes_per_field.",
   {
     type: "object",
     properties: {
@@ -208,29 +395,41 @@ tool(
         enum: ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"],
         default: "domtrace",
       },
+      since_seq: { type: "integer", description: "shorthand for filters.since_seq (inclusive)" },
+      until_seq: { type: "integer", description: "shorthand for filters.until_seq (inclusive)" },
       filters: {
         type: "object",
         properties: {
           type: { type: "array", items: { type: "string" } },
-          interface: { type: "string" },
+          interface: { type: "string", description: "exact interface name or wildcard pattern (e.g. 'GPU*')" },
+          interfaces: { type: "array", items: { type: "string" }, description: "multi-interface OR match (wildcards supported)" },
+          exclude_interfaces: { type: "array", items: { type: "string" }, description: "exclude matching interfaces (wildcards supported)" },
           member: { type: "string" },
+          members: { type: "array", items: { type: "string" }, description: "multi-member OR match" },
           origin_call_id: { type: "integer" },
           pid: { type: "integer" },
           context_id: { type: "integer" },
           realm_kind: { type: "string", enum: ["window", "iframe", "worker", "about_blank"] },
+          worker_instance_id: { type: "string", description: "filter records belonging to a specific worker_instance_id" },
           url_contains: { type: "string" },
           since_seq: { type: "integer" },
+          until_seq: { type: "integer" },
+          exception_name: { type: "string", description: "match exception name (e.g. 'NotAllowedError', 'SecurityError')" },
+          stack_func: { type: "string", description: "match stack frame func substring" },
+          stack_col_gte: { type: "integer", description: "match any stack frame with col >= N" },
+          stack_col_lte: { type: "integer", description: "match any stack frame with col <= N" },
           text: { type: "string" },
         },
       },
       group_by: {
         type: "array",
         items: { type: "string" },
-        description: "for mode='aggregate': fields to group by (default ['interface','member','type','realm_kind'])",
+        description: "for mode='aggregate': fields to group by (default ['interface','member','type'])",
       },
-      where: { type: "object", description: "generic field filter (exact / {contains} / {in} / {gte,lte,ne})" },
+      where: { type: "object", description: "generic field filter (exact / {contains} / {regex} / {in} / {gte,lte,gt,lt,ne})" },
       fields: { type: "array", items: { type: "string" }, description: "project only these fields (dot paths supported)" },
-      max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes" },
+      exclude_fields: { type: "array", items: { type: "string" }, description: "drop noisy fields such as ['stack','thisObj'] (dot paths supported)" },
+      max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes (0 = no truncation even in compact mode)" },
       cursor: { type: "string" },
       limit: { type: "integer", default: 50 },
       mode: { type: "string", enum: ["compact", "raw", "aggregate", "timeline"], default: "compact" },
@@ -239,10 +438,11 @@ tool(
 )(function getRecords(this: void, args: Args, mgr?: any): Rec {
   const s = sessionOf(args, mgr || getMgr());
   let log = args["log"] !== undefined && args["log"] !== null ? args["log"] : "domtrace";
-  const filters = args["filters"] || {};
+  const filters = { ...(args["filters"] || {}) };
   const mode = args["mode"] !== undefined && args["mode"] !== null ? args["mode"] : "compact";
   const where = args["where"] as Record<string, any> | undefined;
   const fields = args["fields"] as string[] | undefined;
+  const excludeFields = args["exclude_fields"] as string[] | undefined;
   const maxBytesPerField = args["max_bytes_per_field"] as number | undefined;
   const ctxReg = loadContextRegistry(s.trace_root);
 
@@ -261,12 +461,28 @@ tool(
     throw new ToolError(`no files for log '${log}' under ${s.trace_root}`);
   }
 
-  const sinceSeq = filters["since_seq"] !== undefined
-    ? filters["since_seq"] : cur["since_seq"];
+  const sinceSeq = args["since_seq"] !== undefined
+    ? args["since_seq"]
+    : (filters["since_seq"] !== undefined ? filters["since_seq"] : cur["since_seq"]);
+  const untilSeq = args["until_seq"] !== undefined
+    ? args["until_seq"]
+    : (filters["until_seq"] !== undefined ? filters["until_seq"] : cur["until_seq"]);
   let typeFilter = filters["type"];
   if (typeof typeFilter === "string") typeFilter = [typeFilter];
   const textFilter = filters["text"];
   const urlFilter = filters["url_contains"];
+
+  // Resolve worker_instance_id -> allowed execution_realm_ids for fast matching
+  let allowedWorkerRealmIds: Set<string> | null = null;
+  if (filters["worker_instance_id"]) {
+    const wid = String(filters["worker_instance_id"]);
+    allowedWorkerRealmIds = new Set<string>();
+    for (const wi of ctxReg.workerInstances) {
+      if (wi.worker_instance_id === wid && wi.execution_realm_id) {
+        allowedWorkerRealmIds.add(wi.execution_realm_id);
+      }
+    }
+  }
 
   // ---- P0-1: server-side aggregate mode ----
   if (mode === "aggregate") {
@@ -295,7 +511,7 @@ tool(
         const rtype = rec["type"];
         if (rtype === "trace_init" || rtype === "context_init") return;
         const enriched = enrichRecordWithRealm(rec, ctxReg);
-        if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+        if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq, untilSeq, allowedWorkerRealmIds)) return;
         if (where && !matchWhere(enriched, where)) return;
         totalMatched += 1;
 
@@ -372,7 +588,7 @@ tool(
       total_matched: totalMatched,
       unique_groups: buckets.size,
       truncated: buckets.size > sorted.length,
-      groups: projectItems(sorted, fields, maxBytesPerField),
+      groups: projectItems(sorted, fields, maxBytesPerField, excludeFields),
     }, { traceRoot: s.trace_root, toolName: "get_records_aggregate" });
   }
 
@@ -388,7 +604,7 @@ tool(
           const rec = jsonlDec.parseLine(line);
           if (!rec || rec["type"] === "trace_init") return;
           const enriched = enrichRecordWithRealm(rec, ctxReg);
-          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq, untilSeq, allowedWorkerRealmIds)) return;
           if (where && !matchWhere(enriched, where)) return;
           const member = String(rec["member"] || "");
           const rtype = String(rec["type"] || "");
@@ -502,7 +718,7 @@ tool(
           const rec = jsonlDec.parseLine(line);
           if (!rec || rec["type"] === "trace_init") return;
           const enriched = enrichRecordWithRealm(rec, ctxReg);
-          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq, untilSeq, allowedWorkerRealmIds)) return;
           if (where && !matchWhere(enriched, where)) return;
           events.push({
             ts: rec["ts"] ?? 0,
@@ -527,16 +743,16 @@ tool(
           const rec = jsonlDec.parseLine(line);
           if (!rec || rec["type"] === "trace_init") return;
           const enriched = enrichRecordWithRealm(rec, ctxReg);
-          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) return;
+          if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq, untilSeq, allowedWorkerRealmIds)) return;
           if (where && !matchWhere(enriched, where)) return;
-          events.push(compactRecord(enriched, relPath(p, s.trace_root), null));
+          events.push(compactRecord(enriched, relPath(p, s.trace_root), null, maxBytesPerField));
           if (events.length >= limit * 2) return false;
         });
       }
     }
 
     events.sort((a, b) => ((a["ts"] as number) || 0) - ((b["ts"] as number) || 0));
-    const page = projectItems(events.slice(0, limit), fields, maxBytesPerField);
+    const page = projectItems(events.slice(0, limit), fields, maxBytesPerField, excludeFields);
     return makeResult({
       session_id: s.session_id,
       log,
@@ -547,7 +763,7 @@ tool(
     }, { traceRoot: s.trace_root, toolName: `get_records_timeline_${log}` });
   }
 
-  // ---- Standard paginated compact / raw mode ----
+  // ---- Standard paginated compact / raw mode (streaming O(1) RAM + lazy seq index) ----
   const limit = clampLimit(args["limit"]);
   const startOffsets = (cur["offsets"] || {}) as Rec;
   const matched: Rec[] = [];
@@ -556,6 +772,7 @@ tool(
   const committed: Rec = { ...startOffsets };
   const nextOffsets: Rec = { ...startOffsets };
   let truncatedByBudget = false;
+  let stopAll = false;
 
   // 1.4 / 1.5 / 2.2: Generic ObjectLineageIndex + per-canvas 2D context_state & draw_sequence_id across domtrace
   const canvasStates = new Map<string, Record<string, unknown>>();
@@ -571,19 +788,35 @@ tool(
   const CANVAS_READ_MEMBERS = new Set(["getImageData", "toDataURL", "toBlob", "convertToBlob"]);
   const CANVAS_TEXT_MEMBERS = new Set(["measureText", "fillText", "strokeText"]);
 
-  outer:
+  const effectiveSinceSeq = typeof sinceSeq === "number"
+    ? sinceSeq
+    : (where && typeof where["seq"] === "object" && where["seq"] !== null && typeof where["seq"]["gte"] === "number"
+      ? Number(where["seq"]["gte"])
+      : null);
+  const filterPid = typeof filters["pid"] === "number" ? filters["pid"] : null;
+
   for (const p of paths) {
-    const off0 = (startOffsets[p] as number) || 0;
-    for (const [off, line] of readLinesFrom(p, off0)) {
+    if (stopAll) break;
+    // If file is per-PID (jscall/event/cookie/storage/wasm/entropy) and filters.pid does not match, skip whole file!
+    if (filterPid !== null && log !== "domtrace") {
+      const fpid = pidFromFilename(p, log);
+      if (fpid !== null && fpid !== filterPid) continue;
+    }
+    let off0 = (startOffsets[p] as number) || 0;
+    if (off0 === 0 && effectiveSinceSeq !== null && effectiveSinceSeq > 0) {
+      off0 = findSeekOffsetForSeq(s.trace_root, p, effectiveSinceSeq, filterPid);
+    }
+
+    streamLines(p, (line, off, lineEnd) => {
       totalSeen += 1;
       if (totalSeen > scanBudget) {
         truncatedByBudget = true;
-        break outer;
+        stopAll = true;
+        return false;
       }
       const rec = jsonlDec.parseLine(line);
-      const lineEnd = off + byteLength(line) + 1;
       nextOffsets[p] = lineEnd;
-      if (rec === null) continue;
+      if (rec === null) return;
 
       // Update generic ObjectLineageIndex & per-canvas state/draw sequence BEFORE filtering
       let ctxStateSnap: Record<string, unknown> | null = null;
@@ -600,7 +833,6 @@ tool(
         const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
         const seqNum = typeof rec["seq"] === "number" ? rec["seq"] : 0;
 
-        // Track generic object creation / return lineage across ALL interfaces
         if (valObjId && valObjId !== objId && (rtype === "call" || rtype === "construct" || rtype === "get")) {
           const argObjs = Array.isArray(rec["argObjs"]) ? (rec["argObjs"] as Rec[]) : [];
           const firstArgObj = argObjs.length > 0 ? argObjs[0] : null;
@@ -630,7 +862,6 @@ tool(
           });
         }
 
-        // Remember call_seq -> receiver object for promise_settle correlation
         if (seqNum > 0 && (rtype === "call" || rtype === "get") && rec["promise_id"] !== undefined) {
           callSeqToObj.set(`${pid}:${seqNum}`, {
             thisObjId: objId,
@@ -642,7 +873,6 @@ tool(
           });
         }
 
-        // Lookup lineage for current record's thisObj (or promise_settle's originating call_seq)
         if (rtype === "promise_settle" && typeof rec["call_seq"] === "number" && rec["call_seq"] > 0) {
           const cinfo = callSeqToObj.get(`${pid}:${rec["call_seq"]}`);
           if (cinfo) {
@@ -693,13 +923,12 @@ tool(
         enriched["draw_sequence_id"] = drawSeqMeta.draw_sequence_id;
         enriched["ops_since_last_read"] = drawSeqMeta.ops_since_last_read;
       }
-      // 1.3: Ensure promise_settle exposes normalized resolved_value alongside value / bufferSummary
       if (enriched["type"] === "promise_settle" && enriched["state"] === "fulfilled" && enriched["resolved_value"] === undefined) {
         enriched["resolved_value"] = enriched["bufferSummary"] !== undefined ? enriched["bufferSummary"] : enriched["value"];
       }
 
-      if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq)) continue;
-      if (where && !matchWhere(enriched, where)) continue;
+      if (!matchRecord(enriched, filters, typeFilter, textFilter, urlFilter, sinceSeq, untilSeq, allowedWorkerRealmIds)) return;
+      if (where && !matchWhere(enriched, where)) return;
       const item = mode === "raw"
         ? (() => {
             const out: Rec = { ...enriched };
@@ -714,15 +943,16 @@ tool(
             }
             return out;
           })()
-        : compactRecord(enriched, relPath(p, s.trace_root), off);
+        : compactRecord(enriched, relPath(p, s.trace_root), off, maxBytesPerField);
       matched.push(item);
       if (matched.length <= limit) {
-        committed[p] = lineEnd; // 页内记录：安全推进
+        committed[p] = lineEnd;
       } else {
-        nextOffsets[p] = committed[p]; // 溢出：回退到最后页内行末
-        break outer;
+        nextOffsets[p] = committed[p];
+        stopAll = true;
+        return false;
       }
-    }
+    }, off0);
   }
   if (truncatedByBudget && matched.length <= limit) {
     for (const k of Object.keys(nextOffsets)) delete nextOffsets[k];
@@ -730,12 +960,13 @@ tool(
   }
 
   const hasMore = matched.length > limit;
-  const page = projectItems(matched.slice(0, limit), fields, maxBytesPerField);
+  const page = projectItems(matched.slice(0, limit), fields, maxBytesPerField, excludeFields);
   let cursorOut: string | null = null;
   if (hasMore || truncatedByBudget) {
     cursorOut = encodeCursor({
       log, offsets: nextOffsets,
       since_seq: sinceSeq !== undefined ? sinceSeq : null,
+      until_seq: untilSeq !== undefined ? untilSeq : null,
     });
   }
   return makeResult({
@@ -755,50 +986,172 @@ function relPath(p: string, root: string): string {
   return p;
 }
 
-function readLinesFrom(p: string, offset: number): Array<[number, string]> {
-  /** 从字节偏移读完整行（独立读，不影响共享游标；半行丢弃）。 */
-  const out: Array<[number, string]> = [];
-  let data: Buffer;
+interface SeqIndexEntry {
+  size: number;
+  mtimeMs: number;
+  monotonic: boolean;
+  points: Array<{ off: number; seq: number }>;
+  byPid: Record<string, Array<{ off: number; seq: number }>>;
+}
+
+function findSeekOffsetForSeq(
+  traceRoot: string,
+  filePath: string,
+  sinceSeq: number,
+  pidFilter: number | null,
+): number {
+  let st: fs.Stats;
   try {
-    const fd = fs.openSync(p, "r");
-    try {
-      const size = Math.max(0, fs.fstatSync(fd).size - offset);
-      data = Buffer.alloc(size);
-      if (size > 0) fs.readSync(fd, data, 0, size, offset);
-    } finally {
-      fs.closeSync(fd);
-    }
+    st = fs.statSync(filePath);
   } catch {
-    return out;
+    return 0;
   }
-  let start = 0;
-  while (true) {
-    const nl = data.indexOf(0x0a, start);
-    if (nl < 0) break;
-    let end = nl;
-    if (end > start && data[end - 1] === 0x0d) end--;
-    out.push([offset + start, data.toString("utf8", start, end)]);
-    start = nl + 1;
+  if (st.size < 8 * 1024 * 1024) return 0; // <8MB scans in <30ms directly
+
+  const idxPath = path.join(traceRoot, "_mcp_seq_index.json");
+  let allIdx: Record<string, SeqIndexEntry> = {};
+  try {
+    if (fs.existsSync(idxPath)) {
+      const parsed = JSON.parse(fs.readFileSync(idxPath, "utf8"));
+      if (parsed && typeof parsed === "object") allIdx = parsed as Record<string, SeqIndexEntry>;
+    }
+  } catch { /* ignore */ }
+
+  const key = relPath(filePath, traceRoot);
+  let entry = allIdx[key];
+  if (!entry || entry.size !== st.size || entry.mtimeMs !== st.mtimeMs) {
+    const STEP = 4 * 1024 * 1024;
+    const points: Array<{ off: number; seq: number }> = [];
+    const byPid: Record<string, Array<{ off: number; seq: number }>> = {};
+    let nextMark = 0;
+    const nextPidMark: Record<string, number> = {};
+    let prevSeq = -1;
+    let monotonic = true;
+    const seqRe = /"seq":(\d+)/;
+    const pidRe = /"pid":(\d+)/;
+    streamLines(filePath, (line, off) => {
+      if (off < nextMark && Object.keys(nextPidMark).length > 0) {
+        // Still check if a new PID or PID checkpoint needs recording every 4MB
+      }
+      const sm = seqRe.exec(line);
+      if (!sm) return;
+      const seq = Number(sm[1]);
+      if (seq < prevSeq) monotonic = false;
+      prevSeq = seq;
+      if (off >= nextMark) {
+        points.push({ off, seq });
+        nextMark = off + STEP;
+      }
+      const pm = pidRe.exec(line);
+      if (pm) {
+        const pk = pm[1];
+        const pmMark = nextPidMark[pk] || 0;
+        if (off >= pmMark) {
+          if (!byPid[pk]) byPid[pk] = [];
+          byPid[pk].push({ off, seq });
+          nextPidMark[pk] = off + STEP;
+        }
+      }
+    });
+    entry = { size: st.size, mtimeMs: st.mtimeMs, monotonic, points, byPid };
+    allIdx[key] = entry;
+    writeJsonAtomic(idxPath, allIdx);
   }
-  return out;
+
+  const arr = pidFilter !== null
+    ? (entry.byPid[String(pidFilter)] || [])
+    : (entry.monotonic ? entry.points : []);
+  if (arr.length === 0) return 0;
+  let bestOff = 0;
+  for (const pt of arr) {
+    if (pt.seq < sinceSeq) bestOff = pt.off;
+    else break;
+  }
+  return bestOff;
+}
+
+function wildcardMatches(pattern: string, value: string): boolean {
+  if (!pattern.includes("*")) return value === pattern;
+  const escaped = pattern.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+  return new RegExp(`^${escaped}$`).test(value);
 }
 
 function matchRecord(
   rec: Rec, filters: Rec, typeFilter: string[] | undefined,
   textFilter: string | undefined, urlFilter: string | undefined,
-  sinceSeq: unknown,
+  sinceSeq: unknown, untilSeq?: unknown,
+  allowedWorkerRealmIds?: Set<string> | null,
 ): boolean {
   if (typeFilter && typeFilter.length > 0 && !typeFilter.includes(rec["type"] as string)) {
     return false;
   }
   if (sinceSeq !== undefined && sinceSeq !== null) {
     const seq = rec["seq"];
-    if (seq === undefined || seq === null || seq < (sinceSeq as number)) return false;
+    if (typeof seq !== "number" || seq < (sinceSeq as number)) return false;
   }
-  for (const k of ["interface", "member", "pid", "origin_call_id", "context_id", "realm_kind"]) {
+  if (untilSeq !== undefined && untilSeq !== null) {
+    const seq = rec["seq"];
+    if (typeof seq !== "number" || seq > (untilSeq as number)) return false;
+  }
+  const iface = String(rec["interface"] || "");
+  if (filters["interface"] !== undefined && filters["interface"] !== null) {
+    if (!wildcardMatches(String(filters["interface"]), iface)) return false;
+  }
+  if (Array.isArray(filters["interfaces"]) && filters["interfaces"].length > 0) {
+    const ok = filters["interfaces"].some((pat: unknown) => wildcardMatches(String(pat), iface));
+    if (!ok) return false;
+  }
+  if (Array.isArray(filters["exclude_interfaces"]) && filters["exclude_interfaces"].length > 0) {
+    const hit = filters["exclude_interfaces"].some((pat: unknown) => wildcardMatches(String(pat), iface));
+    if (hit) return false;
+  }
+  const member = String(rec["member"] || "");
+  if (filters["member"] !== undefined && filters["member"] !== null) {
+    if (member !== String(filters["member"])) return false;
+  }
+  if (Array.isArray(filters["members"]) && filters["members"].length > 0) {
+    if (!filters["members"].includes(member)) return false;
+  }
+  for (const k of ["pid", "origin_call_id", "context_id", "realm_kind"]) {
     if (filters[k] !== undefined && filters[k] !== null && rec[k] !== filters[k]) {
       return false;
     }
+  }
+  if (allowedWorkerRealmIds !== null && allowedWorkerRealmIds !== undefined) {
+    const rid = String(rec["execution_realm_id"] || `${rec["pid"] || 0}:${rec["context_id"] || 0}`);
+    if (!allowedWorkerRealmIds.has(rid)) return false;
+  }
+  if (filters["exception_name"]) {
+    const wantExc = String(filters["exception_name"]);
+    const excName = String(rec["exception_name"] || "");
+    const excDetail = (rec["exception_detail"] || {}) as Rec;
+    const rejReason = (rec["rejected_reason"] || {}) as Rec;
+    const excStr = typeof rec["exception"] === "string" ? rec["exception"] : "";
+    const matchedExc =
+      excName === wantExc ||
+      String(excDetail["name"] || "") === wantExc ||
+      String(rejReason["name"] || "") === wantExc ||
+      excStr.includes(wantExc);
+    if (!matchedExc) return false;
+  }
+  if (filters["stack_func"] || filters["stack_col_gte"] !== undefined || filters["stack_col_lte"] !== undefined) {
+    const stack = rec["stack"];
+    if (!Array.isArray(stack) || stack.length === 0) return false;
+    const wantFunc = filters["stack_func"] ? String(filters["stack_func"]) : null;
+    const colGte = filters["stack_col_gte"] !== undefined && filters["stack_col_gte"] !== null
+      ? Number(filters["stack_col_gte"]) : null;
+    const colLte = filters["stack_col_lte"] !== undefined && filters["stack_col_lte"] !== null
+      ? Number(filters["stack_col_lte"]) : null;
+    const frameHit = stack.some((fr) => {
+      if (!fr || typeof fr !== "object") return false;
+      const fo = fr as Rec;
+      if (wantFunc && !String(fo["func"] || "").includes(wantFunc)) return false;
+      const col = typeof fo["col"] === "number" ? fo["col"] : (typeof fo["column"] === "number" ? fo["column"] : null);
+      if (colGte !== null && (col === null || col < colGte)) return false;
+      if (colLte !== null && (col === null || col > colLte)) return false;
+      return true;
+    });
+    if (!frameHit) return false;
   }
   if (urlFilter) {
     const hay = rec["url"];
@@ -1128,7 +1481,8 @@ tool(
   "Full detail of one call: enter/leave slot fields (parent, depth, " +
   "opcode/pc or noPc tag), func dict metadata, source context lines " +
   "(script_<sha>.js around dict line), children summary, optional backward " +
-  "ancestor chain (direction='ancestors'|'both' for branch decision trace), " +
+  "ancestor chain (direction='ancestors'|'both' or shorthand ancestors=N), " +
+  "attached exception_throw events (include_exceptions=true), " +
   "and all DOM/network records attached via origin_call_id.",
   {
     type: "object",
@@ -1142,7 +1496,17 @@ tool(
         default: "children",
         description: "'children' (default), 'ancestors' (backward call-stack trace to nearest Scripted fun_calls), or 'both'",
       },
+      ancestors: {
+        type: "integer",
+        maximum: 100,
+        description: "shorthand: include up to N ancestor calls (automatically sets direction='both' if direction is omitted)",
+      },
       max_ancestors: { type: "integer", default: 20, maximum: 100 },
+      include_exceptions: {
+        type: "boolean",
+        default: true,
+        description: "attach exception_throw events triggered inside this call (default true)",
+      },
       source_context_lines: { type: "integer", default: 5, maximum: 50 },
     },
     required: ["pid", "call_id"],
@@ -1164,14 +1528,37 @@ tool(
       `pid ${pid} has no jscall forest; known: ${[...fsSet.forests.keys()]}`);
   }
   const nCtx = Math.min(Math.max(intOr(args["source_context_lines"], 5), 0), 50);
-  const direction = (args["direction"] as "children" | "ancestors" | "both") || "children";
-  const maxAncestors = Math.min(Math.max(intOr(args["max_ancestors"], 20), 1), 100);
+  const ancestorsShorthand = typeof args["ancestors"] === "number" && args["ancestors"] > 0
+    ? Math.min(args["ancestors"], 100)
+    : null;
+  const direction = (args["direction"] as "children" | "ancestors" | "both")
+    || (ancestorsShorthand !== null ? "both" : "children");
+  const maxAncestors = ancestorsShorthand !== null
+    ? ancestorsShorthand
+    : Math.min(Math.max(intOr(args["max_ancestors"], 20), 1), 100);
   const d = ct.callDetail(fsSet, pid, callId, nCtx, { direction, maxAncestors });
   if (d === null) {
     throw new ToolError(
       `call (pid=${pid}, call_id=${callId}) not found; use get_call_tree to list call_ids`);
   }
-  return makeResult({ session_id: s.session_id, ...d });
+  const includeExceptions = args["include_exceptions"] !== undefined ? !!args["include_exceptions"] : true;
+  if (includeExceptions) {
+    const jscallFile = path.join(s.trace_root, "jscall", `trace_jscall_process_${pid}.jsonl`);
+    if (fs.existsSync(jscallFile)) {
+      const excs: Rec[] = [];
+      streamLines(jscallFile, (line) => {
+        if (!line.includes('"exception_throw"')) return;
+        const rec = jsonlDec.parseLine(line);
+        if (!rec || rec["type"] !== "exception_throw") return;
+        if (rec["origin_call_id"] === callId) {
+          excs.push(rec);
+          if (excs.length >= 20) return false;
+        }
+      });
+      if (excs.length > 0) (d as Rec)["exceptions"] = excs;
+    }
+  }
+  return makeResult({ session_id: s.session_id, ...d }, { traceRoot: s.trace_root, toolName: "get_call_detail" });
 });
 
 tool(

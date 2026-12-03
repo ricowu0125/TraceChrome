@@ -17,6 +17,7 @@ import { loadContextRegistry, enrichRecordWithRealm, streamLines } from "../deco
 import { collectLogFiles, globSync, pidFromFilename } from "../tailer";
 import {
   ToolError, clampLimit, decodeCursor, encodeCursor, makeResult, tool, truncateText, TOOLS,
+  resolveDotPath, parseAllowedJsonValue,
 } from "./common";
 import { getMgr, sessionOf } from "./control";
 
@@ -405,6 +406,9 @@ tool(
       session_id: { type: "string" },
       kind: { type: "string", enum: ["script", "eval", "worker", "wasm", "html"] },
       url_contains: { type: "string" },
+      parent_document_url: { type: "string", description: "filter scripts whose inline/iframe parent_document_url contains this substring" },
+      context_id: { type: "integer", description: "filter eval/scripts associated with this context_id" },
+      trigger_func_id: { type: "integer", description: "filter scripts whose func_id_range contains this func_id (or eval triggered by it)" },
       pid: { type: "integer" },
       realm_kind: { type: "string", enum: ["window", "iframe", "worker", "about_blank"] },
       limit: { type: "integer", default: 100 },
@@ -414,6 +418,9 @@ tool(
   const s = sessionOf(args, mgr || getMgr());
   const wantKind = args["kind"] ? String(args["kind"]) : null;
   const urlContains = args["url_contains"] ? String(args["url_contains"]) : null;
+  const wantParentDoc = args["parent_document_url"] ? String(args["parent_document_url"]) : null;
+  const wantCtxId = args["context_id"] !== undefined && args["context_id"] !== null ? Number(args["context_id"]) : null;
+  const wantTriggerFuncId = args["trigger_func_id"] !== undefined && args["trigger_func_id"] !== null ? Number(args["trigger_func_id"]) : null;
   const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
   const wantRealmKind = args["realm_kind"] ? String(args["realm_kind"]) : null;
   const limit = clampLimit(args["limit"] ?? 100);
@@ -718,6 +725,20 @@ tool(
       if (wantRealmKind && !insts.some((x) => x.realm_kind === wantRealmKind) && evalMeta?.realm_kind !== wantRealmKind) continue;
       if (urlContains && !primaryUrl.includes(urlContains) && !bn.includes(urlContains) &&
           !insts.some((x) => x.url.includes(urlContains))) continue;
+      if (wantParentDoc && !insts.some((x) => (x.parent_document_url || "").includes(wantParentDoc)) &&
+          !(evalMeta?.execution_context_url || "").includes(wantParentDoc)) continue;
+      if (wantCtxId !== null) {
+        const ctxMatch = evalMeta?.context_id === wantCtxId ||
+          [...pids].some((p) => ctxReg.lookup(p, wantCtxId) !== undefined);
+        if (!ctxMatch) continue;
+      }
+      if (wantTriggerFuncId !== null) {
+        const funcMatch = insts.some((x) =>
+          x.func_id_range !== undefined &&
+          wantTriggerFuncId >= x.func_id_range[0] &&
+          wantTriggerFuncId <= x.func_id_range[1]);
+        if (!funcMatch) continue;
+      }
 
       const layout = inspectSourceLayout(f);
       const resolved = insts.length > 0 || !!primaryUrl;
@@ -1217,7 +1238,14 @@ tool(
     properties: {
       session_id: { type: "string" },
       pid: { type: "integer" },
+      channel: { type: "string", description: "filter by channel (e.g. 'Window', 'Worker', 'DedicatedWorkerGlobalScope', 'MessagePort')" },
+      direction: { type: "string", enum: ["send", "receive"], description: "return only sends or only receives" },
+      data_event: { type: "string", description: "match payload.event or substring in message payload (e.g. 'interactiveBegin', 'complete')" },
+      since_seq: { type: "integer" },
+      until_seq: { type: "integer" },
       time_range: { type: "array", items: { type: "integer" }, description: "[start_ts_ms, end_ts_ms]" },
+      include_payload: { type: "boolean", default: false, description: "include full parsed/raw payload on send entries" },
+      max_preview_bytes: { type: "integer", default: 140, description: "preview truncation length in chars (0 = no truncation)" },
       include_failed: { type: "boolean", default: true, description: "include failed_attempts array for throwing postMessage calls" },
       limit: { type: "integer", default: 100 },
     },
@@ -1225,6 +1253,14 @@ tool(
 )(function getMessages(this: void, args: Args, mgr?: any): Rec {
   const s = sessionOf(args, mgr || getMgr());
   const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const wantChannel = args["channel"] ? String(args["channel"]) : null;
+  const wantDirection = args["direction"] ? String(args["direction"]) : null;
+  const wantDataEvent = args["data_event"] ? String(args["data_event"]) : null;
+  const sinceSeq = args["since_seq"] !== undefined && args["since_seq"] !== null ? Number(args["since_seq"]) : null;
+  const untilSeq = args["until_seq"] !== undefined && args["until_seq"] !== null ? Number(args["until_seq"]) : null;
+  const includePayload = !!args["include_payload"];
+  const maxPreview = args["max_preview_bytes"] !== undefined && args["max_preview_bytes"] !== null
+    ? Number(args["max_preview_bytes"]) : 140;
   const tr = Array.isArray(args["time_range"]) && args["time_range"].length >= 2
     ? [Number(args["time_range"][0]), Number(args["time_range"][1])] as [number, number]
     : null;
@@ -1294,6 +1330,11 @@ tool(
         return;
       }
 
+      const payloadStr = typeof payload === "string" ? payload : JSON.stringify(payload);
+      const parsedPayload = parseAllowedJsonValue(payload);
+      const payloadEvent = parsedPayload.parsed && typeof parsedPayload.parsed === "object" && !Array.isArray(parsedPayload.parsed)
+        ? (parsedPayload.parsed as Rec)["event"]
+        : undefined;
       sends.push({
         ts,
         seq: rec["seq"],
@@ -1314,7 +1355,9 @@ tool(
         target_origin: targetOrigin,
         data_type: dataType,
         payload_type: dataType,
-        data_preview: truncateText(typeof payload === "string" ? payload : JSON.stringify(payload), 140),
+        ...(payloadEvent !== undefined ? { data_event: payloadEvent } : {}),
+        data_preview: maxPreview === 0 ? payloadStr : truncateText(payloadStr, maxPreview),
+        ...(includePayload ? { payload: parsedPayload.status === "parsed_json" ? parsedPayload.parsed : payload } : {}),
         match_status: "unmatched",
       });
     });
@@ -1483,9 +1526,42 @@ tool(
     best.del["matched_send_seq"] = snd["seq"];
   }
 
-  const combined = [...sends, ...deliveriesList].sort(
+  let combined = [...sends, ...deliveriesList].sort(
     (a, b) => ((a["ts"] as number) || 0) - ((b["ts"] as number) || 0),
   );
+  if (wantDirection) {
+    combined = combined.filter((m) => m["direction"] === wantDirection);
+  }
+  if (wantChannel) {
+    combined = combined.filter((m) =>
+      String(m["channel"] || "") === wantChannel ||
+      String(m["target_interface"] || "") === wantChannel);
+  }
+  if (sinceSeq !== null) {
+    combined = combined.filter((m) => typeof m["seq"] === "number" && (m["seq"] as number) >= sinceSeq);
+  }
+  if (untilSeq !== null) {
+    combined = combined.filter((m) => typeof m["seq"] === "number" && (m["seq"] as number) <= untilSeq);
+  }
+  if (wantDataEvent) {
+    const matchedRecvSeqs = new Set<number>();
+    for (const sItem of sends) {
+      const evStr = String(sItem["data_event"] || "");
+      const prevStr = String(sItem["data_preview"] || "");
+      if (evStr === wantDataEvent || prevStr.includes(wantDataEvent)) {
+        if (typeof sItem["matched_receive_seq"] === "number") {
+          matchedRecvSeqs.add(sItem["matched_receive_seq"] as number);
+        }
+      }
+    }
+    combined = combined.filter((m) => {
+      if (m["direction"] === "send") {
+        return String(m["data_event"] || "") === wantDataEvent ||
+          String(m["data_preview"] || "").includes(wantDataEvent);
+      }
+      return typeof m["seq"] === "number" && matchedRecvSeqs.has(m["seq"] as number);
+    });
+  }
   const page = combined.slice(0, limit);
 
   return makeResult({
@@ -1728,15 +1804,19 @@ function readTypedSlice(
 
 tool(
   "get_blob",
-  "Read a full binary blob dumped by Chromium under <trace_root>/blobs/ (referenced by " +
+  "Read or list binary blobs dumped by Chromium under <trace_root>/blobs/ (referenced by " +
   "bufferSummary.full_ref for Canvas ImageData pixels, AudioBuffer Float32 samples, " +
-  "SubtleCrypto ArrayBuffers, etc.). Supports format='summary'|'typed'|'hex'|'base64' " +
-  "with dtype decoding (including IEEE-754 float16, float32, uint8clamped) and pagination.",
+  "SubtleCrypto ArrayBuffers, etc.). Pass list=true (or omit full_ref) to enumerate blobs " +
+  "with optional min_nonzero filter; pass full_ref to decode with format='summary'|'typed'|'hex'|'base64' " +
+  "and optional verify_sha256 integrity check.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
-      full_ref: { type: "string", description: "relative blob path from bufferSummary.full_ref, e.g. 'blobs/ef09a67aa97e4908_9216.bin'" },
+      full_ref: { type: "string", description: "relative blob path from bufferSummary.full_ref, e.g. 'blobs/ef09a67aa97e4908_9216.bin' (omit or set list=true to list session blobs)" },
+      list: { type: "boolean", default: false, description: "list all blobs under <trace_root>/blobs/ with byteLength/sha256/nonZeroBytes" },
+      min_nonzero: { type: "integer", description: "when listing blobs, include only blobs with >= N non-zero bytes" },
+      verify_sha256: { type: "string", description: "optional expected SHA-256 hex (full or prefix) to verify blob integrity" },
       format: { type: "string", enum: ["summary", "typed", "hex", "base64"], default: "summary" },
       dtype: {
         type: "string",
@@ -1744,15 +1824,49 @@ tool(
         default: "uint8",
       },
       offset: { type: "integer", default: 0, description: "element offset (for format='typed') or byte offset (for hex/base64)" },
-      limit: { type: "integer", default: 256, description: "max elements (up to 4096 for typed) or bytes (up to 65536 for hex/base64)" },
+      limit: { type: "integer", default: 256, description: "max elements (up to 4096 for typed), bytes (up to 65536 for hex/base64), or listed blobs" },
     },
-    required: ["full_ref"],
   },
 )(function getBlob(this: void, args: Args, mgr?: any): Rec {
   const s = sessionOf(args, mgr || getMgr());
-  const ref = String(args["full_ref"] || "").trim();
-  if (!ref) throw new ToolError("get_blob requires full_ref (e.g. 'blobs/<sha>_<len>.bin')");
   const blobsRoot = path.resolve(s.trace_root, "blobs");
+  const ref = String(args["full_ref"] || "").trim();
+
+  if (args["list"] || !ref) {
+    if (!fs.existsSync(blobsRoot) || !fs.statSync(blobsRoot).isDirectory()) {
+      return makeResult({ session_id: s.session_id, total: 0, blobs: [] });
+    }
+    const minNonZero = args["min_nonzero"] !== undefined && args["min_nonzero"] !== null
+      ? Number(args["min_nonzero"]) : null;
+    const lim = clampLimit(args["limit"] ?? 100);
+    const names = fs.readdirSync(blobsRoot).filter((f) => f.endsWith(".bin")).sort();
+    const list: Rec[] = [];
+    for (const fn of names) {
+      const fullPath = path.join(blobsRoot, fn);
+      let buf: Buffer;
+      try { buf = fs.readFileSync(fullPath); } catch { continue; }
+      let nonZero = 0;
+      const scanCap = Math.min(buf.length, 262144);
+      for (let i = 0; i < scanCap; i++) if (buf[i] !== 0) nonZero++;
+      if (minNonZero !== null && nonZero < minNonZero) continue;
+      const sha = crypto.createHash("sha256").update(buf).digest("hex");
+      list.push({
+        full_ref: `blobs/${fn}`,
+        byteLength: buf.length,
+        sha256: sha,
+        nonZeroBytes: nonZero,
+        head_hex: buf.subarray(0, Math.min(16, buf.length)).toString("hex"),
+      });
+    }
+    return makeResult({
+      session_id: s.session_id,
+      total: list.length,
+      returned: Math.min(list.length, lim),
+      truncated: list.length > lim,
+      blobs: list.slice(0, lim),
+    }, { traceRoot: s.trace_root, toolName: "get_blob_list" });
+  }
+
   const cleanRel = ref.startsWith("blobs/") ? ref.slice(6) : ref;
   const resolved = path.resolve(blobsRoot, cleanRel);
   if (!resolved.startsWith(blobsRoot + path.sep)) {
@@ -1763,6 +1877,13 @@ tool(
   }
   const buf = fs.readFileSync(resolved);
   const sha256 = crypto.createHash("sha256").update(buf).digest("hex");
+  const verifySha = args["verify_sha256"] ? String(args["verify_sha256"]).trim().toLowerCase() : null;
+  const verifyMeta: Rec = verifySha
+    ? {
+        verify_sha256: verifySha,
+        sha256_match: sha256.startsWith(verifySha) || sha256 === verifySha,
+      }
+    : {};
   const fmt = String(args["format"] || "summary");
   const dtype = String(args["dtype"] || "uint8");
   const offset = Math.max(0, Number(args["offset"] || 0));
@@ -1776,6 +1897,7 @@ tool(
       path: resolved,
       byteLength: buf.length,
       sha256,
+      ...verifyMeta,
       dtype,
       total_elements: ts.totalElements,
       stats: ts.stats,
@@ -1791,6 +1913,7 @@ tool(
       full_ref: `blobs/${path.basename(resolved)}`,
       byteLength: buf.length,
       sha256,
+      ...verifyMeta,
       dtype,
       offset,
       returned: ts.values.length,
@@ -1807,6 +1930,7 @@ tool(
     full_ref: `blobs/${path.basename(resolved)}`,
     byteLength: buf.length,
     sha256,
+    ...verifyMeta,
     format: fmt,
     offset,
     returned_bytes: slice.length,
@@ -1971,23 +2095,87 @@ tool(
 });
 
 // ============================================================================
-// 4.1: get_decision_probe — Host reads immediately preceding a target call/postMessage
+// 4.1 + F14-F17 + F36: get_decision_probe — Host reads around a target call/postMessage
 // ============================================================================
+function matchesExcludeEntry(patterns: string[], iface: string, member: string): boolean {
+  if (patterns.length === 0) return false;
+  const full = `${iface}.${member}`;
+  for (const raw of patterns) {
+    const p = raw.trim();
+    if (!p) continue;
+    if (p.includes("*")) {
+      const re = new RegExp(`^${p.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*")}$`);
+      if (re.test(full) || re.test(iface)) return true;
+    } else if (p.includes(".")) {
+      if (full === p) return true;
+    } else if (iface === p || member === p) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function summarizeProbeWindow(records: Rec[]): Rec[] {
+  const buckets = new Map<string, {
+    api: string;
+    interface: string;
+    member: string;
+    count: number;
+    first_seq: number;
+    last_seq: number;
+    sample_value?: unknown;
+    sample_args?: unknown;
+  }>();
+  for (const r of records) {
+    const iface = String(r["interface"] || "");
+    const member = String(r["member"] || "");
+    const api = `${iface}.${member}`;
+    const seq = typeof r["seq"] === "number" ? r["seq"] : 0;
+    let b = buckets.get(api);
+    if (!b) {
+      b = {
+        api,
+        interface: iface,
+        member,
+        count: 0,
+        first_seq: seq,
+        last_seq: seq,
+        ...(r["value"] !== undefined ? { sample_value: typeof r["value"] === "string" ? truncateText(r["value"], 100) : truncateText(JSON.stringify(r["value"]), 100) } : {}),
+        ...(r["args"] !== undefined && (!Array.isArray(r["args"]) || (r["args"] as unknown[]).length > 0)
+          ? { sample_args: truncateText(JSON.stringify(r["args"]), 100) }
+          : {}),
+      };
+      buckets.set(api, b);
+    }
+    b.count += 1;
+    if (seq < b.first_seq) b.first_seq = seq;
+    if (seq > b.last_seq) b.last_seq = seq;
+  }
+  return [...buckets.values()].sort((a, b) => b.count - a.count || a.first_seq - b.first_seq);
+}
+
 tool(
   "get_decision_probe",
-  "Summarize the preceding N host API reads in the same realm (and optionally its spawned " +
-  "Workers) leading up to a target seq or decision event (e.g. Window.postMessage matching " +
-  "'interactiveBegin' or 'complete'). Answers 'what host values did the script read right " +
-  "before making this branch decision?'.",
+  "Summarize the preceding (and optionally following) N host API reads in the same realm " +
+  "(and its spawned Workers) around a target seq or decision event (e.g. Window.postMessage " +
+  "matching 'interactiveBegin' or args_path='0.event', args_equals='complete'). " +
+  "Defaults to compact detail='summary' (grouped by interface.member, guaranteed <256KB); " +
+  "pass detail='full' for per-record timeline, exclude=['Window.get window',...] to filter noise, " +
+  "and after_window_size>0 to inspect post-decision calls.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
-      target_seq: { type: "integer", description: "explicit domtrace seq of the decision call (optional; if omitted, matches member/text)" },
+      target_seq: { type: "integer", description: "explicit domtrace seq of the decision call (optional; if omitted, matches member/text/args_path)" },
       member: { type: "string", default: "postMessage", description: "decision call member to locate when target_seq is omitted" },
-      text: { type: "string", description: "optional substring match inside the decision call (e.g. 'interactiveBegin')" },
+      text: { type: "string", description: "optional substring match inside raw record or JSON.stringify(args)" },
+      args_path: { type: "string", description: "dot-path inside args to match (e.g. '0.event' or '0.type'; auto-parses JSON string args)" },
+      args_equals: { description: "expected value at args_path (exact match)" },
       pid: { type: "integer" },
-      window_size: { type: "integer", default: 80, description: "number of preceding host reads to return (max 300)" },
+      window_size: { type: "integer", default: 80, description: "number of preceding host reads to inspect (max 300)" },
+      after_window_size: { type: "integer", default: 0, description: "optional number of host reads AFTER target_seq to inspect (max 300)" },
+      exclude: { type: "array", items: { type: "string" }, description: "exclude noisy APIs e.g. ['Window.get window', 'Window.atob', 'CSS*']" },
+      detail: { type: "string", enum: ["summary", "full"], default: "summary", description: "'summary' (default, grouped by interface.member) or 'full' (per-record list)" },
       include_workers: { type: "boolean", default: true, description: "also include reads from Workers spawned by the decision realm" },
     },
   },
@@ -2000,8 +2188,14 @@ tool(
   const wantSeq = args["target_seq"] !== undefined && args["target_seq"] !== null ? Number(args["target_seq"]) : null;
   const wantMember = args["member"] ? String(args["member"]) : "postMessage";
   const wantText = args["text"] ? String(args["text"]) : null;
+  const argsPath = args["args_path"] ? String(args["args_path"]) : null;
+  const hasArgsEquals = "args_equals" in args && args["args_equals"] !== undefined;
+  const argsEquals = args["args_equals"];
   const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
   const windowSize = Math.min(Math.max(Number(args["window_size"] || 80), 1), 300);
+  const afterWindowSize = Math.min(Math.max(Number(args["after_window_size"] || 0), 0), 300);
+  const excludePatterns: string[] = Array.isArray(args["exclude"]) ? args["exclude"].map(String) : [];
+  const detailMode: "summary" | "full" = args["detail"] === "full" ? "full" : "summary";
   const includeWorkers = args["include_workers"] !== undefined ? !!args["include_workers"] : true;
   const ctxReg = loadContextRegistry(s.trace_root);
 
@@ -2020,7 +2214,15 @@ tool(
       return;
     }
     if (rec["member"] !== wantMember) return;
-    if (wantText && !line.includes(wantText)) return;
+    if (wantText) {
+      const argsStr = rec["args"] !== undefined ? JSON.stringify(rec["args"]) : "";
+      if (!line.includes(wantText) && !argsStr.includes(wantText)) return;
+    }
+    if (argsPath) {
+      const resolved = resolveDotPath({ args: rec["args"] }, `args.${argsPath}`);
+      if (resolved.status !== "ok" && resolved.status !== "null") return;
+      if (hasArgsEquals && resolved.value !== argsEquals) return;
+    }
     targetRec = rec;
     return false;
   });
@@ -2029,7 +2231,7 @@ tool(
     throw new ToolError(
       wantSeq !== null
         ? `target_seq ${wantSeq} not found in run.jsonl`
-        : `no record matching member='${wantMember}'${wantText ? ` text='${wantText}'` : ""} in run.jsonl`,
+        : `no record matching member='${wantMember}'${wantText ? ` text='${wantText}'` : ""}${argsPath ? ` args_path='${argsPath}'` : ""} in run.jsonl`,
     );
   }
 
@@ -2047,17 +2249,23 @@ tool(
     }
   }
 
-  // Pass 2: collect sliding window of preceding host reads in allowedRealms
+  // Pass 2: collect sliding window before target_seq (and optional window after target_seq)
   const ring: Rec[] = [];
-  const byInterface = new Map<string, number>();
+  const afterList: Rec[] = [];
 
   streamLines(runPath, (line) => {
     let rec: Rec;
     try { rec = JSON.parse(line) as Rec; } catch { return; }
     const seq = typeof rec["seq"] === "number" ? rec["seq"] : 0;
-    if (seq >= tSeq) return false;
+    if (seq === tSeq) return;
+    if (seq > tSeq && afterWindowSize === 0) return false;
+    if (seq > tSeq && afterList.length >= afterWindowSize) return false;
     const rtype = String(rec["type"] || "");
     if (!rtype || rtype === "trace_init" || rtype === "context_init") return;
+    const iface = String(rec["interface"] || "");
+    const member = String(rec["member"] || "");
+    if (matchesExcludeEntry(excludePatterns, iface, member)) return;
+
     const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
     const info = ctxReg.inferForRecord(rec);
     const rid = info.execution_realm_id || `${pid}:${rec["context_id"] || 0}`;
@@ -2070,10 +2278,10 @@ tool(
       realm_id: rid,
       realm_kind: info.realm_kind,
       type: rtype,
-      interface: rec["interface"],
-      member: rec["member"],
+      interface: iface,
+      member,
       origin_call_id: rec["origin_call_id"] ?? 0,
-      ...(rec["value"] !== undefined ? { value: typeof rec["value"] === "string" ? truncateText(rec["value"], 160) : rec["value"] } : {}),
+      ...(rec["value"] !== undefined ? { value: typeof rec["value"] === "string" ? truncateText(rec["value"], 120) : rec["value"] } : {}),
       ...(rec["value_type"] !== undefined ? { value_type: rec["value_type"] } : {}),
       ...(rec["args"] !== undefined ? { args: rec["args"] } : {}),
       ...(rec["arg_types"] !== undefined ? { arg_types: rec["arg_types"] } : {}),
@@ -2081,21 +2289,20 @@ tool(
       ...(rec["rejected_reason"] !== undefined ? { rejected_reason: rec["rejected_reason"] } : {}),
       ...(rec["exception_detail"] !== undefined ? { exception_detail: rec["exception_detail"] } : {}),
     };
-    ring.push(entry);
-    if (ring.length > windowSize) ring.shift();
+    if (seq < tSeq) {
+      ring.push(entry);
+      if (ring.length > windowSize) ring.shift();
+    } else {
+      afterList.push(entry);
+    }
   });
 
-  for (const r of ring) {
-    const k = `${String(r["interface"] || "")}.${String(r["member"] || "")}`;
-    byInterface.set(k, (byInterface.get(k) || 0) + 1);
-  }
-  const topApis = [...byInterface.entries()]
-    .sort((a, b) => b[1] - a[1])
-    .slice(0, 30)
-    .map(([api, count]) => ({ api, count }));
+  const precedingSummary = summarizeProbeWindow(ring);
+  const afterSummary = afterWindowSize > 0 ? summarizeProbeWindow(afterList) : [];
 
   return makeResult({
     session_id: s.session_id,
+    detail: detailMode,
     decision: {
       seq: tSeq,
       ts: tTs,
@@ -2112,9 +2319,262 @@ tool(
     included_realms: [...allowedRealms],
     window_size: windowSize,
     returned: ring.length,
-    top_preceding_apis: topApis,
-    preceding_reads: ring,
+    top_preceding_apis: precedingSummary.slice(0, 40),
+    ...(detailMode === "full" ? { preceding_reads: ring } : {}),
+    ...(afterWindowSize > 0 ? {
+      after_window_size: afterWindowSize,
+      after_returned: afterList.length,
+      top_following_apis: afterSummary.slice(0, 40),
+      ...(detailMode === "full" ? { following_reads: afterList } : {}),
+    } : {}),
   }, { traceRoot: s.trace_root, toolName: "get_decision_probe" });
+});
+
+// ============================================================================
+// F19: get_calls_by_func — Query all jscall records & aggregates for a func_id
+// ============================================================================
+tool(
+  "get_calls_by_func",
+  "Stream jscall/*.jsonl to retrieve all call and call_aggregate records for a given " +
+  "func_id (from get_func_dict / list_scripts / get_call_tree), enriched with function " +
+  "name/url/line/column metadata. Supports pid, min_duration_us, since_seq, until_seq, exception_only.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      func_id: { type: "integer", description: "target func_id from dict.jsonl" },
+      pid: { type: "integer" },
+      min_duration_us: { type: "integer", default: 0 },
+      since_seq: { type: "integer" },
+      until_seq: { type: "integer" },
+      exception_only: { type: "boolean", default: false },
+      limit: { type: "integer", default: 100 },
+    },
+    required: ["func_id"],
+  },
+)(function getCallsByFunc(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const funcId = Number(args["func_id"]);
+  if (!Number.isFinite(funcId)) {
+    throw new ToolError("get_calls_by_func requires integer func_id");
+  }
+  const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const minDur = Math.max(Number(args["min_duration_us"] || 0), 0);
+  const sinceSeq = args["since_seq"] !== undefined && args["since_seq"] !== null ? Number(args["since_seq"]) : null;
+  const untilSeq = args["until_seq"] !== undefined && args["until_seq"] !== null ? Number(args["until_seq"]) : null;
+  const excOnly = !!args["exception_only"];
+  const limit = clampLimit(args["limit"] ?? 100);
+
+  const jscallDir = path.join(s.trace_root, "jscall");
+  const jscallFiles = collectLogFiles(s.trace_root, "jscall");
+  if (jscallFiles.length === 0) {
+    throw new ToolError(`no jscall files under ${jscallDir}`);
+  }
+
+  // Load func metadata from dict.jsonl per PID
+  const dictByPid = new Map<number, Rec>();
+  for (const dp of globSync(path.join(jscallDir, "*.dict.jsonl")).sort()) {
+    const fpid = pidFromFilename(dp.replace(".dict.jsonl", ".jsonl"), "jscall");
+    if (fpid === null) continue;
+    if (wantPid !== null && fpid !== wantPid) continue;
+    const fi = new FuncDict(dp).get(funcId);
+    if (fi) dictByPid.set(fpid, fi as unknown as Rec);
+  }
+
+  const needle = `"func_id":${funcId}`;
+  const calls: Rec[] = [];
+  const aggregates: Rec[] = [];
+  let totalCalls = 0;
+
+  for (const jf of jscallFiles) {
+    const fpid = pidFromFilename(jf, "jscall");
+    if (wantPid !== null && fpid !== null && fpid !== wantPid) continue;
+    streamLines(jf, (line) => {
+      if (!line.includes(needle)) return;
+      let rec: Rec;
+      try { rec = JSON.parse(line) as Rec; } catch { return; }
+      if (rec["func_id"] !== funcId) return;
+      const rtype = String(rec["type"] || "");
+      if (rtype === "call_aggregate") {
+        aggregates.push(rec);
+        return;
+      }
+      if (rtype !== "call") return;
+      const seq = typeof rec["seq"] === "number" ? rec["seq"] : 0;
+      if (sinceSeq !== null && seq < sinceSeq) return;
+      if (untilSeq !== null && seq > untilSeq) return;
+      const dur = typeof rec["duration_us"] === "number" ? rec["duration_us"] : 0;
+      if (dur < minDur) return;
+      if (excOnly && !rec["exception"]) return;
+      totalCalls += 1;
+      if (calls.length < limit) {
+        calls.push({
+          call_id: rec["seq"],
+          pid: rec["pid"],
+          tid: rec["tid"],
+          ts: rec["ts"],
+          origin_call_id: rec["origin_call_id"] ?? 0,
+          kind: rec["kind"],
+          duration_us: dur,
+          exception: !!rec["exception"],
+          ...(rec["async_origin_call_id"] !== undefined ? {
+            async_origin_call_id: rec["async_origin_call_id"],
+            async_call_seq: rec["async_call_seq"],
+            async_promise_id: rec["async_promise_id"],
+          } : {}),
+        });
+      }
+    });
+  }
+
+  const funcMeta: Rec = {};
+  for (const [p, fi] of dictByPid) funcMeta[String(p)] = fi;
+
+  return makeResult({
+    session_id: s.session_id,
+    func_id: funcId,
+    func_meta_by_pid: funcMeta,
+    total_calls_matched: totalCalls,
+    returned: calls.length,
+    truncated: totalCalls > calls.length,
+    calls,
+    ...(aggregates.length > 0 ? { aggregates } : {}),
+  }, { traceRoot: s.trace_root, toolName: "get_calls_by_func" });
+});
+
+// ============================================================================
+// F32 / F33 / F34: search_all — Cross-log streaming search (substring/regex + JSONL export)
+// ============================================================================
+tool(
+  "search_all",
+  "Cross-log streaming O(1)-memory search across domtrace, jscall, cookie, storage, event, " +
+  "wasm, and entropy logs. Supports literal substring or regex=true matching, pid/seq range " +
+  "filtering, and optional export_path to dump all matching records (up to 50,000) to JSONL.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      query: { type: "string", description: "substring or regex pattern to search" },
+      regex: { type: "boolean", default: false, description: "treat query as a JavaScript RegExp" },
+      case_insensitive: { type: "boolean", default: false },
+      logs: {
+        type: "array",
+        items: { type: "string", enum: ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"] },
+        description: "subset of logs to search (default: all 7 JSONL logs)",
+      },
+      pid: { type: "integer" },
+      since_seq: { type: "integer" },
+      until_seq: { type: "integer" },
+      limit: { type: "integer", default: 50, description: "max matching records returned in response (up to 500)" },
+      export_path: { type: "string", description: "optional absolute or relative path to export all matching JSONL lines (up to 50,000)" },
+    },
+    required: ["query"],
+  },
+)(function searchAll(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const query = String(args["query"] || "");
+  if (!query) throw new ToolError("search_all requires non-empty query");
+  const isRegex = !!args["regex"];
+  const ci = !!args["case_insensitive"];
+  let re: RegExp | null = null;
+  if (isRegex) {
+    try {
+      re = new RegExp(query, ci ? "i" : "");
+    } catch (e) {
+      throw new ToolError(`invalid regex '${query}': ${(e as Error).message}`);
+    }
+  }
+  const needleLower = ci ? query.toLowerCase() : query;
+  const allLogs = ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"];
+  const wantLogs: string[] = Array.isArray(args["logs"]) && args["logs"].length > 0
+    ? args["logs"].map(String).filter((x) => allLogs.includes(x))
+    : allLogs;
+  const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const sinceSeq = args["since_seq"] !== undefined && args["since_seq"] !== null ? Number(args["since_seq"]) : null;
+  const untilSeq = args["until_seq"] !== undefined && args["until_seq"] !== null ? Number(args["until_seq"]) : null;
+  const limit = clampLimit(args["limit"] ?? 50);
+  const exportPath = args["export_path"] ? path.resolve(String(args["export_path"])) : null;
+  const exportCap = 50000;
+
+  let exportFd: number | null = null;
+  let exportedCount = 0;
+  if (exportPath) {
+    fs.mkdirSync(path.dirname(exportPath), { recursive: true });
+    exportFd = fs.openSync(exportPath, "w");
+  }
+
+  const hits: Rec[] = [];
+  const countsByLog: Record<string, number> = {};
+  let totalHits = 0;
+  const maxTotalScanHits = exportFd !== null ? exportCap : limit;
+
+  try {
+    for (const logName of wantLogs) {
+      if (totalHits >= maxTotalScanHits) break;
+      const files = logName === "domtrace"
+        ? (fs.existsSync(path.join(s.trace_root, "run.jsonl")) ? [path.join(s.trace_root, "run.jsonl")] : [])
+        : collectLogFiles(s.trace_root, logName);
+      for (const fp of files) {
+        if (totalHits >= maxTotalScanHits) break;
+        if (wantPid !== null && logName !== "domtrace") {
+          const fpid = pidFromFilename(fp, logName);
+          if (fpid !== null && fpid !== wantPid) continue;
+        }
+        const rel = path.relative(s.trace_root, fp);
+        streamLines(fp, (line, off) => {
+          const matched = re
+            ? re.test(line)
+            : (ci ? line.toLowerCase().includes(needleLower) : line.includes(query));
+          if (!matched) return;
+          let rec: Rec;
+          try { rec = JSON.parse(line) as Rec; } catch { return; }
+          if (wantPid !== null && rec["pid"] !== wantPid) return;
+          if (sinceSeq !== null && (typeof rec["seq"] !== "number" || (rec["seq"] as number) < sinceSeq)) return;
+          if (untilSeq !== null && (typeof rec["seq"] !== "number" || (rec["seq"] as number) > untilSeq)) return;
+
+          totalHits += 1;
+          countsByLog[logName] = (countsByLog[logName] || 0) + 1;
+          if (exportFd !== null && exportedCount < exportCap) {
+            fs.writeSync(exportFd, JSON.stringify({ _log: logName, _file: rel, _offset: off, ...rec }) + "\n");
+            exportedCount += 1;
+          }
+          if (hits.length < limit) {
+            hits.push({
+              _log: logName,
+              _file: rel,
+              _offset: off,
+              seq: rec["seq"],
+              ts: rec["ts"],
+              pid: rec["pid"],
+              type: rec["type"],
+              ...(rec["interface"] !== undefined ? { interface: rec["interface"] } : {}),
+              ...(rec["member"] !== undefined ? { member: rec["member"] } : {}),
+              ...(rec["func_id"] !== undefined ? { func_id: rec["func_id"] } : {}),
+              ...(rec["origin_call_id"] !== undefined ? { origin_call_id: rec["origin_call_id"] } : {}),
+              ...(rec["value"] !== undefined ? { value: truncateText(typeof rec["value"] === "string" ? rec["value"] : JSON.stringify(rec["value"]), 160) } : {}),
+              ...(rec["args"] !== undefined ? { args: truncateText(JSON.stringify(rec["args"]), 160) } : {}),
+              ...(rec["exception"] !== undefined ? { exception: truncateText(String(rec["exception"]), 160) } : {}),
+            });
+          }
+          if (totalHits >= maxTotalScanHits) return false;
+        });
+      }
+    }
+  } finally {
+    if (exportFd !== null) fs.closeSync(exportFd);
+  }
+
+  return makeResult({
+    session_id: s.session_id,
+    query,
+    regex: isRegex,
+    counts_by_log: countsByLog,
+    returned: hits.length,
+    total_found: totalHits,
+    truncated: totalHits >= maxTotalScanHits,
+    ...(exportPath ? { export_path: exportPath, exported_count: exportedCount } : {}),
+    hits,
+  }, { traceRoot: s.trace_root, toolName: "search_all" });
 });
 
 export const getApiFootprint = TOOLS.get("get_api_footprint")!.handler;
@@ -2128,3 +2588,5 @@ export const snapshotScripts = TOOLS.get("snapshot_scripts")!.handler;
 export const getBlob = TOOLS.get("get_blob")!.handler;
 export const getCanvasSequences = TOOLS.get("get_canvas_sequences")!.handler;
 export const getDecisionProbe = TOOLS.get("get_decision_probe")!.handler;
+export const getCallsByFunc = TOOLS.get("get_calls_by_func")!.handler;
+export const searchAll = TOOLS.get("search_all")!.handler;

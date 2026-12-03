@@ -400,6 +400,137 @@ def command_get(args: argparse.Namespace) -> int:
     return 0
 
 
+def command_decision_probe(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    run_path = root / "run.jsonl"
+    if not run_path.exists():
+        raise SystemExit(f"run.jsonl not found under {root}")
+    target: dict[str, Any] | None = None
+    with run_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            obj = parse_json_line(line)
+            if not isinstance(obj, dict):
+                continue
+            if args.pid is not None and obj.get("pid") != args.pid:
+                continue
+            if args.target_seq is not None:
+                if obj.get("seq") == args.target_seq:
+                    target = obj
+                    break
+                continue
+            if obj.get("member") != args.member:
+                continue
+            if args.text and args.text not in line and args.text not in json.dumps(obj.get("args", ""), ensure_ascii=False):
+                continue
+            target = obj
+            break
+    if target is None:
+        raise SystemExit("decision target record not found")
+    t_seq = int(target.get("seq") or 0)
+    t_pid = target.get("pid")
+    t_ctx = target.get("context_id")
+    excludes = [x.strip() for x in (args.exclude or "").split(",") if x.strip()]
+    ring: list[dict[str, Any]] = []
+    after: list[dict[str, Any]] = []
+    with run_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            obj = parse_json_line(line)
+            if not isinstance(obj, dict):
+                continue
+            seq = int(obj.get("seq") or 0)
+            if seq == t_seq or obj.get("type") in ("trace_init", "context_init"):
+                continue
+            if seq > t_seq and args.after <= 0:
+                break
+            if seq > t_seq and len(after) >= args.after:
+                break
+            if t_pid is not None and obj.get("pid") != t_pid:
+                continue
+            if not args.all_contexts and t_ctx is not None and obj.get("context_id") != t_ctx:
+                continue
+            iface = str(obj.get("interface") or "")
+            member = str(obj.get("member") or "")
+            full = f"{iface}.{member}"
+            if any(ex == full or ex == iface or ex == member for ex in excludes):
+                continue
+            if seq < t_seq:
+                ring.append(obj)
+                if len(ring) > args.window:
+                    ring.pop(0)
+            else:
+                after.append(obj)
+    buckets: dict[str, dict[str, Any]] = {}
+    for r in ring:
+        k = f"{r.get('interface', '')}.{r.get('member', '')}"
+        b = buckets.setdefault(k, {"api": k, "count": 0, "first_seq": r.get("seq"), "last_seq": r.get("seq")})
+        b["count"] += 1
+        b["last_seq"] = r.get("seq")
+    out = {
+        "decision": {"seq": t_seq, "pid": t_pid, "context_id": t_ctx, "interface": target.get("interface"), "member": target.get("member"), "args": target.get("args")},
+        "window": args.window,
+        "preceding_summary": sorted(buckets.values(), key=lambda x: (-x["count"], x["first_seq"] or 0)),
+        **({"preceding_reads": [base_summary(r) for r in ring]} if args.detail == "full" else {}),
+        **({"following_reads": [base_summary(r) for r in after]} if after else {}),
+    }
+    print(json.dumps(out, ensure_ascii=False, indent=2))
+    return 0
+
+
+def command_canvas_sequences(args: argparse.Namespace) -> int:
+    root = resolve_root(args.root)
+    run_path = root / "run.jsonl"
+    if not run_path.exists():
+        raise SystemExit(f"run.jsonl not found under {root}")
+    canvas2d = {"CanvasRenderingContext2D", "OffscreenCanvasRenderingContext2D"}
+    webgl = {"WebGLRenderingContext", "WebGL2RenderingContext"}
+    audio = {"OfflineAudioContext", "AudioContext", "BaseAudioContext", "AudioBuffer", "AnalyserNode", "OscillatorNode", "DynamicsCompressorNode", "AudioParam"}
+    reads = {"getImageData", "toDataURL", "toBlob", "convertToBlob", "readPixels", "startRendering", "getChannelData", "copyFromChannel", "getFloatFrequencyData", "getByteFrequencyData", "getFloatTimeDomainData", "getByteTimeDomainData"}
+    pending: dict[str, dict[str, Any]] = {}
+    seqs: list[dict[str, Any]] = []
+    with run_path.open("r", encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            if not any(tok in line for tok in ("Canvas", "WebGL", "Audio", "Analyser", "Oscillator", "Compressor")):
+                continue
+            obj = parse_json_line(line)
+            if not isinstance(obj, dict):
+                continue
+            iface = str(obj.get("interface") or "")
+            domain = "canvas2d" if iface in canvas2d or iface in ("HTMLCanvasElement", "OffscreenCanvas") else ("webgl" if iface in webgl else ("webaudio" if iface in audio else None))
+            if not domain or (args.kind != "all" and domain != args.kind):
+                continue
+            pid = obj.get("pid", 0)
+            if args.pid is not None and pid != args.pid:
+                continue
+            oid = (obj.get("thisObj") or {}).get("id") if isinstance(obj.get("thisObj"), dict) else None
+            if not oid:
+                continue
+            key = f"{pid}:{domain}:{oid}"
+            st = pending.setdefault(key, {"idx": 0, "ops": [], "state": {}})
+            member = str(obj.get("member") or "")
+            if member in reads:
+                st["idx"] += 1
+                entry = {
+                    "draw_sequence_id": f"{pid}:{oid}:{st['idx']}" if domain == "canvas2d" else f"{pid}:{domain}:{oid}:{st['idx']}",
+                    "kind": domain,
+                    "pid": pid,
+                    "context_object_id": oid,
+                    "read_seq": obj.get("seq"),
+                    "read_method": member,
+                    "ops_since_last_read": len(st["ops"]),
+                    "context_state": dict(st["state"]),
+                    **({"bufferSummary": obj.get("bufferSummary")} if "bufferSummary" in obj else {}),
+                    **({"ops": st["ops"]} if args.include_ops else {}),
+                }
+                seqs.append(entry)
+                st["ops"] = []
+            elif not member.startswith("get "):
+                if member.startswith("set "):
+                    st["state"][member[4:]] = obj.get("value")
+                st["ops"].append({"seq": obj.get("seq"), "interface": iface, "member": member, "args": obj.get("args")})
+    print(json.dumps({"kind": args.kind, "total": len(seqs), "sequences": seqs[: args.limit]}, ensure_ascii=False, indent=2))
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Query TraceChrome trace_root evidence without losing source locations.")
     sub = parser.add_subparsers(dest="cmd", required=True)
@@ -444,6 +575,27 @@ def build_parser() -> argparse.ArgumentParser:
     p_get.add_argument("--pretty", action="store_true")
     p_get.add_argument("--out", help="write exact value to file and print output path")
     p_get.set_defaults(func=command_get)
+
+    p_dp = sub.add_parser("decision-probe", help="summarize host API reads around a target seq or postMessage")
+    p_dp.add_argument("root", help="TraceChrome trace_root directory")
+    p_dp.add_argument("--target-seq", type=int)
+    p_dp.add_argument("--member", default="postMessage")
+    p_dp.add_argument("--text")
+    p_dp.add_argument("--pid", type=int)
+    p_dp.add_argument("--window", type=int, default=80)
+    p_dp.add_argument("--after", type=int, default=0)
+    p_dp.add_argument("--exclude", default="", help="comma-separated noisy APIs e.g. 'Window.get window,Window.atob'")
+    p_dp.add_argument("--detail", choices=["summary", "full"], default="summary")
+    p_dp.add_argument("--all-contexts", action="store_true")
+    p_dp.set_defaults(func=command_decision_probe)
+
+    p_cs = sub.add_parser("canvas-sequences", help="group Canvas 2D / WebGL / WebAudio draw sequences by read-back")
+    p_cs.add_argument("root", help="TraceChrome trace_root directory")
+    p_cs.add_argument("--kind", choices=["all", "canvas2d", "webgl", "webaudio"], default="all")
+    p_cs.add_argument("--pid", type=int)
+    p_cs.add_argument("--include-ops", action="store_true")
+    p_cs.add_argument("--limit", type=int, default=50)
+    p_cs.set_defaults(func=command_canvas_sequences)
 
     return parser
 

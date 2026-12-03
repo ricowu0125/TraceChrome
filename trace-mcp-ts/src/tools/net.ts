@@ -7,7 +7,7 @@ import * as path from "path";
 import * as hp from "../decoders/httpacket";
 import { loadContextRegistry, enrichRecordWithRealm } from "../decoders/context";
 import {
-  ToolError, clampLimit, decodeCursor, encodeCursor, makeResult, tool,
+  ToolError, clampLimit, decodeCursor, encodeCursor, makeResult, tool, TOOLS,
   applyWhere, projectItems, projectObject,
 } from "./common";
 import { getMgr, sessionOf, cdpFor } from "./control";
@@ -28,12 +28,56 @@ function directOrCdp(s: Session, backend?: string | null):
   return ["cdp", cdpFor(s)];
 }
 
+function shannonEntropy(s: string): number {
+  if (!s.length) return 0;
+  const sample = s.length > 4096 ? s.slice(0, 4096) : s;
+  const freq = new Map<number, number>();
+  for (let i = 0; i < sample.length; i++) {
+    const c = sample.charCodeAt(i);
+    freq.set(c, (freq.get(c) || 0) + 1);
+  }
+  let h = 0;
+  const inv = 1 / sample.length;
+  for (const cnt of freq.values()) {
+    const p = cnt * inv;
+    h -= p * Math.log2(p);
+  }
+  return h;
+}
+
+function detectEncryptedBody(bodyObj: unknown, contentType = ""): boolean {
+  if (!bodyObj || typeof bodyObj !== "object") return false;
+  const bo = bodyObj as Rec;
+  const ct = contentType.toLowerCase();
+  if (ct.includes("javascript") || ct.includes("ecmascript") || ct.includes("html") ||
+      ct.includes("css") || ct.includes("image/") || ct.includes("font/") || ct.includes("wasm")) {
+    return false;
+  }
+  const text = typeof bo["text"] === "string" ? bo["text"] : "";
+  if (text.length < 64) {
+    if (bo["kind"] === "base64" && typeof bo["bytes"] === "number" && (bo["bytes"] as number) >= 64) {
+      return !ct.includes("image/") && !ct.includes("font/") && !ct.includes("audio/") && !ct.includes("video/");
+    }
+    return false;
+  }
+  const trimmed = text.trim();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith("<")) {
+    try {
+      JSON.parse(trimmed);
+      return false;
+    } catch { /* continue checking */ }
+  }
+  const wsRatio = (trimmed.match(/\s/g)?.length || 0) / trimmed.length;
+  const ent = shannonEntropy(trimmed);
+  return wsRatio < 0.02 && ent >= 4.7;
+}
+
 tool(
   "get_http_flows",
   "Flow-level HTTP list (redirect chains aggregated). Default mode='compact' " +
   "outputs lean essential columns (request_key/method/url/status/duration_ms/" +
   "origin_pid/origin_call_id/capture_status/realm_kind) so 60+ flows stay <15KB. " +
-  "Supports fields/where/max_bytes_per_field; pass mode='full' for all raw index fields.",
+  "Supports filters (url_contains/url_regex/method/status/origin_call_id), fields/where/max_bytes_per_field; pass mode='full' for all raw index fields.",
   {
     type: "object",
     properties: {
@@ -43,6 +87,7 @@ tool(
         type: "object",
         properties: {
           url_contains: { type: "string" },
+          url_regex: { type: "string", description: "regex pattern matched against flow url" },
           method: { type: "string" },
           status: { type: "array", items: { type: "integer" } },
           from_cache: { type: "boolean" },
@@ -50,7 +95,7 @@ tool(
           origin_call_id: { type: "integer" },
         },
       },
-      where: { type: "object", description: "generic field filter (exact / {contains} / {in} / {gte,lte,ne})" },
+      where: { type: "object", description: "generic field filter (exact / {contains} / {regex} / {in} / {gte,lte,ne})" },
       fields: { type: "array", items: { type: "string" }, description: "project only these fields" },
       max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes" },
       cursor: { type: "string" },
@@ -62,6 +107,14 @@ tool(
   const s = sessionOf(args, mgr || getMgr());
   const [source, cli] = directOrCdp(s, args["backend"]);
   const filters = args["filters"] || {};
+  let urlRegex: RegExp | null = null;
+  if (filters["url_regex"]) {
+    try {
+      urlRegex = new RegExp(String(filters["url_regex"]));
+    } catch (e) {
+      throw new ToolError(`invalid filters.url_regex: ${(e as Error).message}`);
+    }
+  }
   const mode: "compact" | "full" = args["mode"] === "full" ? "full" : "compact";
   const where = args["where"] as Record<string, any> | undefined;
   const fields = args["fields"] as string[] | undefined;
@@ -105,6 +158,9 @@ tool(
         }
         return row;
       });
+    if (urlRegex) {
+      out = out.filter((row) => urlRegex!.test(String(row["url"] || "")));
+    }
     out = applyWhere(out, where);
     const page = projectItems(out.slice(skip, skip + limit), fields, maxBytesPerField);
     const nextCursor = skip + limit < out.length
@@ -127,6 +183,7 @@ tool(
   const out: Rec[] = [];
   for (const f of flows) {
     if (filters["url_contains"] && !String(f["url"] || "").includes(filters["url_contains"])) continue;
+    if (urlRegex && !urlRegex.test(String(f["url"] || ""))) continue;
     if (filters["method"] && f["method"] !== filters["method"]) continue;
     if (filters["status"] && !filters["status"].includes(f["status"])) continue;
     if (filters["from_cache"] !== undefined && !!f["from_cache"] !== filters["from_cache"]) continue;
@@ -237,6 +294,10 @@ tool(
         detail["creator_context_url"] = resolved.creator_context_url;
         detail["creator_realm_id"] = resolved.creator_realm_id;
       }
+    }
+    const respCt = String(((detail["response"] as Rec)?.["content_type"] || (detail["response"] as Rec)?.["mime_type"] || ""));
+    if (detail["response_body"] && detectEncryptedBody(detail["response_body"], respCt)) {
+      detail["encrypted_body"] = true;
     }
     const projected = projectObject(detail, fields, maxBytesPerField);
     return makeResult(projected, { traceRoot: s.trace_root, toolName: "get_request_detail" });
@@ -445,3 +506,8 @@ tool(
     : hs;
   return makeResult({ session_id: s.session_id, handshakes: filtered });
 });
+
+export const getHttpFlows = TOOLS.get("get_http_flows")!.handler;
+export const getRequestDetail = TOOLS.get("get_request_detail")!.handler;
+export const getWebsocketFrames = TOOLS.get("get_websocket_frames")!.handler;
+export const getWebsocketHandshakes = TOOLS.get("get_websocket_handshakes")!.handler;

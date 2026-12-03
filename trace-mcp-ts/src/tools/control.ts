@@ -186,8 +186,18 @@ tool(
   }
   // 挂 CDP client（lazy：真正第一次用时才建 ws）——TS 版 CdpClient 构造不阻塞
   attachCdp(m, s);
+  const warnings: string[] = [];
+  if (res.env_applied["MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT"] === "0" &&
+      !res.env_applied["MOZ_DOM_JSCALL_MAX_FILE_BYTES"] &&
+      !res.env_applied["MOZ_DOM_JSCALL_SAMPLE_EVERY"]) {
+    warnings.push(
+      "MOZ_DOM_JSCALL_FUNC_DETAIL_LIMIT=0 disables hot-loop folding; consider setting " +
+      "MOZ_DOM_JSCALL_SAMPLE_EVERY (e.g. '10') or MOZ_DOM_JSCALL_MAX_FILE_BYTES to cap log size.",
+    );
+  }
   return makeResult({
     session_id: s.session_id,
+    ...(warnings.length > 0 ? { warnings } : {}),
     trace_root: s.trace_root,
     chrome_pid: res.pid,
     devtools_ws: res.devtools_ws,
@@ -257,15 +267,26 @@ tool(
         evalCount += 1;
         evalBytes += st.size;
       } else if (/\.(jsonl|bin|json)$/.test(fn)) {
-        let lines = 0;
-        if (!fn.endsWith(".bin")) {
+        let lines: number | null = 0;
+        let linesSkipped: string | undefined;
+        if (fn.endsWith(".bin") || fn.endsWith(".json")) {
+          lines = fn.endsWith(".bin") ? 0 : null;
+        } else if (st.size > 32 * 1024 * 1024) {
+          lines = null;
+          linesSkipped = "file_gt_32mb";
+        } else {
           try {
             lines = countLines(p);
           } catch {
             continue;
           }
         }
-        files.push({ path: p, bytes: st.size, lines });
+        files.push({
+          path: p,
+          bytes: st.size,
+          lines,
+          ...(linesSkipped ? { lines_skipped: linesSkipped } : {}),
+        });
       }
     }
   };
@@ -289,22 +310,23 @@ tool(
 function countLines(p: string): number {
   const fd = fs.openSync(p, "r");
   try {
-    const chunk = Buffer.alloc(1 << 16);
+    const chunk = Buffer.allocUnsafe(1 << 18); // 256 KiB
     let n = 0;
     let lastWasNl = true;
     while (true) {
       const r = fs.readSync(fd, chunk, 0, chunk.length, null);
       if (r === 0) break;
-      for (let i = 0; i < r; i++) {
-        if (chunk[i] === 0x0a) {
-          n++;
-          lastWasNl = true;
-        } else {
-          lastWasNl = false;
-        }
+      const view = chunk.subarray(0, r);
+      let pos = 0;
+      while (pos < r) {
+        const idx = view.indexOf(0x0a, pos);
+        if (idx < 0) break;
+        n++;
+        pos = idx + 1;
       }
+      lastWasNl = view[r - 1] === 0x0a;
     }
-    if (!lastWasNl) n++; // 尾部半行也算一行（wc -l 语义相反；Python iterfile 按行）
+    if (!lastWasNl) n++;
     return n;
   } finally {
     fs.closeSync(fd);

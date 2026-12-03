@@ -48,20 +48,21 @@ test("http-transport: full MCP face over HTTP", async (t) => {
     assert.match(sessionId, /^[0-9a-f-]{36}$/);
   });
 
-  await t.test("tools/list returns 32 tools with schemas", async () => {
+  await t.test("tools/list returns 34 tools with schemas", async () => {
     const r = await req(handle.port, "POST", "/mcp", {
       jsonrpc: "2.0", id: 2, method: "tools/list",
     }, sessionId);
     assert.equal(r.status, 200);
     const body = JSON.parse(r.body);
     const tools = body.result.tools as Array<{ name: string }>;
-    assert.equal(tools.length, 32, `expected 32 tools, got ${tools.length}`);
+    assert.equal(tools.length, 34, `expected 34 tools, got ${tools.length}`);
     const names = new Set(tools.map((t2) => t2.name));
     for (const expect of [
       "browser_start", "browser_stop", "get_call_tree", "get_summary", "list_sessions",
       "get_api_footprint", "list_scripts", "get_roots", "get_root_causes",
       "get_exceptions", "diff_sessions", "get_messages", "snapshot_scripts",
       "get_blob", "get_canvas_sequences", "get_decision_probe",
+      "get_calls_by_func", "search_all",
     ]) {
       assert.ok(names.has(expect), `tool ${expect} present`);
     }

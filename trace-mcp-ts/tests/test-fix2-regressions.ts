@@ -183,7 +183,7 @@ test("2.1 + 3.1 + 4.1: get_api_footprint include_workers_of & pagination + get_d
     assert.ok(allApis.some((a: any) => a.interface === "Performance" && a.realm_kind === "worker"));
 
     // 4.1: get_decision_probe finds interactiveBegin & returns preceding host + worker reads
-    const probe = (getDecisionProbe({ session_id, text: "interactiveBegin", include_workers: true }, mgr) as any).structuredContent;
+    const probe = (getDecisionProbe({ session_id, text: "interactiveBegin", include_workers: true, detail: "full" }, mgr) as any).structuredContent;
     assert.equal(probe.decision.seq, 11);
     assert.equal(probe.decision.origin_call_id, 500);
     assert.ok(probe.included_realms.includes("20:200"));
