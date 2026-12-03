@@ -1,12 +1,12 @@
 ---
 name: tracechrome-runtime-analysis
 description: >-
-  面向 Web 安全研究与浏览器运行时分析的技术技能（TraceChrome MCP + Node 宿主兼容闭环）。
-  用于分析客户端脚本执行链、请求签名与设备遥测参数（如 h5st、a_bogus、sensor_data 等）、
-  各类前端人机校验交互流、组合校验与签名链、登录态协议流以及 WebSocket 长连接协议。
-  通过 TraceChrome MCP 34 个工具（browser_start/browser_navigate[preload_script]/wait_for/get_summary/get_api_footprint/list_scripts/get_call_tree/get_call_detail[ancestors,include_exceptions]/get_calls_by_func/search_all/get_http_flows/get_request_detail/get_records/get_blob/get_canvas_sequences/get_decision_probe/get_messages/get_exceptions/get_wasm）
-  采集并分析真实 Chromium 浏览器内核执行证据（含异步双缓冲 jscall 落盘与抽样/背压自降级、Promise .then() 异步血缘关联、60+ 宿主值对象展开、精确入/出参类型、TypedArray/Float16/Float32 数值解码与 blobs/ 内容寻址落盘、Error/DOMException 完整文案、通用对象血缘与流式 GB 级日志检索），再在本地 Node 沙箱中配合只读代理 assets/rtproxy.js（含 proxylog.jsonl 与 WeakMap 原生 toString 保护）
-  迭代收敛到可独立验证的 code.js（或 runtime/*.code.js）、test.py、param_info.md 与 补环境进展清单.md。
+  仅用于 Web 客户端 JS 逆向、请求签名/设备遥测参数（如 h5st、a_bogus、sensor_data）、
+  前端人机校验交互流（Turnstile、滑块、点选等）与登录/WebSocket 协议的本地 Node 补环境复现任务——
+  即需要基于浏览器采集证据与只读代理 assets/rtproxy.js 迭代收敛并交付可独立运行的 code.js（或 runtime/*.code.js）、
+  test.py、param_info.md 与 补环境进展清单.md 时才加载本 skill。
+  注意：本 skill 与 TraceChrome MCP 完全解耦；若只是单纯调用 trace / TraceChrome MCP
+  打开网页、抓包、查看日志、排查问题或测试浏览器功能（无需做本地 Node 补环境复现），请勿加载本 skill。
 ---
 
 # Skill: TraceChrome 浏览器运行时分析与 Node 宿主兼容复现
