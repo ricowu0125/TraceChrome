@@ -1,12 +1,12 @@
 ---
 name: tracechrome-runtime-analysis
 description: >-
-  仅用于 Web 客户端 JS 逆向、请求签名/设备遥测参数（如 h5st、a_bogus、sensor_data）、
-  前端人机校验交互流（Turnstile、滑块、点选等）与登录/WebSocket 协议的本地 Node 补环境复现任务——
+  仅用于 Web 客户端运行时分析、请求签名/设备遥测参数（如 h5st、a_bogus、sensor_data）、
+  前端人机校验交互流（Turnstile、滑块、点选等）与登录/WebSocket 协议的本地 Node 宿主兼容复现任务——
   即需要基于浏览器采集证据与只读代理 assets/rtproxy.js 迭代收敛并交付可独立运行的 code.js（或 runtime/*.code.js）、
   test.py、param_info.md 与 补环境进展清单.md 时才加载本 skill。
   注意：本 skill 与 TraceChrome MCP 完全解耦；若只是单纯调用 trace / TraceChrome MCP
-  打开网页、抓包、查看日志、排查问题或测试浏览器功能（无需做本地 Node 补环境复现），请勿加载本 skill。
+  打开网页、抓包、查看日志、排查问题或测试浏览器功能（无需做本地 Node 宿主兼容复现），请勿加载本 skill。
 ---
 
 # Skill: TraceChrome 浏览器运行时分析与 Node 宿主兼容复现
