@@ -12,13 +12,13 @@
 
 在阶段 1–3 完成 TraceChrome 基线采集与 `get_api_footprint` / `get_object_detail` 盘点后，按以下特征选择本地运行底座（并记录在 `补环境进展清单.md` 的架构决策栏）：
 
-| 维度 | 默认方案：Node（`code.js` + `rtproxy.js`） | 可选方案：`iv8` 社区版（`code_iv8.py`） | 可选方案：`iv8` Pro 版（若有授权） |
-|---|---|---|---|
-| **最适合目标** | 常规/中度请求签名、加密参数、遥测脚本、纯算法/轻 DOM 模块、需独立 `node code.js` 交付 | 重度 WebIDL 原型链/receiver 校验、大量 DOM/CSSOM/SVG/Event 交互、需流式 HTML 解析（`page.load`）与事件循环的脚本 | 在社区版基础上额外依赖 CSS 盒模型布局、多上下文 Worker 并行执行、完整协议栈的重度场景 |
-| **宿主原生保真度** | 需手工维护大区、`fun_to_native`、原型链与 descriptor（按需编 `undetectable` 插件） | C++ 原生 `v8::FunctionTemplate`/`ObjectTemplate`，天然支持 `Illegal invocation`、`[native code]`、`isTrusted=true`、`document.currentScript` | 更高（含布局/动画/多上下文 Worker/spec 边界对齐） |
-| **可观测性与可控性** | **极高**：全 JS 源码可控，`proxylog.jsonl` 逐次落盘 | **中高**：内置 `debug` API 监控、DevTools 远程调试，但 C++ 层闭源不可改 | 同社区版（C++ 层闭源） |
-| **社区版已知缺口** | 需按需手补复杂 DOM/Canvas/Worker | **无 CSS 布局盒模型、无真多上下文 Worker 并行、部分图形/音频/媒体为接口级桩实现、无内置真实网络栈** | 仍有底层图形/音频硬件渲染差异与服务端黑盒风控限制 |
-| **交付形式** | `code.js` + `assets/rtproxy.js` + `test.py` | `code_iv8.py`（或 `runtime/*.iv8.py`）+ `test.py` | 同左（需遵守商业授权要求） |
+| 维度 | 默认方案：Node（`code.js` + `rtproxy.js`） | 可选方案：`iv8`（`code_iv8.py`） |
+|---|---|---|
+| **最适合目标** | 常规/中度请求签名、加密参数、遥测脚本、纯算法/轻 DOM 模块、需独立 `node code.js` 交付 | 重度 WebIDL 原型链/receiver 校验、大量 DOM/CSSOM/SVG/Event 交互、需流式 HTML 解析（`page.load`）与事件循环的脚本 |
+| **宿主原生保真度** | 需手工维护大区、`fun_to_native`、原型链与 descriptor（按需编 `undetectable` 插件） | C++ 原生 `v8::FunctionTemplate`/`ObjectTemplate`，天然支持 `Illegal invocation`、`[native code]`、`isTrusted=true`、`document.currentScript` |
+| **可观测性与可控性** | **极高**：全 JS 源码可控，`proxylog.jsonl` 逐次落盘 | **中高**：内置 `debug` API 监控、DevTools 远程调试，但 C++ 层闭源不可改 |
+| **已知能力边界** | 需按需手补复杂 DOM/Canvas/Worker | **无 CSS 布局盒模型、无真多上下文 Worker 并行、部分图形/音频/媒体为接口级桩实现、无内置真实网络栈** |
+| **交付形式** | `code.js` + `assets/rtproxy.js` + `test.py` | `code_iv8.py`（或 `runtime/*.iv8.py`）+ `test.py` |
 
 ### 选型口诀
 1. **默认先评估 Node**：若 `get_api_footprint` 显示宿主读取集中在常规 `navigator` / `location` / `document` / `storage` / `crypto` / 少量 DOM 节点，优先走 **Node + `rtproxy.js`**（完全透明、可控、易调试、无闭源风险）。
@@ -82,4 +82,4 @@
 3. **跨层非 JS 因素主导**：
    - 本地 `code_iv8.py` 已无异常跑通并实时出值，`test.py` 请求面与 TraceChrome `http_packet` 关键结构核对一致，但服务端仍返回黑盒拒签/降级——此时应优先按 `references/workflow-payload-evidence-gate.md` 与 `references/workflow-codejs-verify-escalate.md` 排查网络层/会话态/风控边界，不要无限堆叠无关补丁。
 4. **许可证边界提醒**：
-   - `iv8` 社区版仅限个人学习、研究与非商业用途，禁止反编译/反汇编或未经许可再分发；商业项目如需使用须获取官方 Pro 授权或改用 Node 方案。
+   - `iv8` 社区版仅限个人学习、研究与非商业用途，禁止反编译/反汇编或未经许可再分发；商业项目请直接使用默认 Node 路线。

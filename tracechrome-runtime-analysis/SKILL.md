@@ -125,7 +125,7 @@ TraceChrome MCP（v0.7.0，35 个工具，Chromium 149 内核级异步无阻塞�
 ### 核心取证与工具规范
 - `references/tracechrome-mcp-tools.md`：TraceChrome MCP `v0.7.0` 35 工具用法、7 档 `trace_profile`、`extra_env` 调优、`get_object_detail` 离线对象详情、60+ 宿主对象与 `blobs/` 二进制解码、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
 - `references/tool-boundaries.md`：TraceChrome MCP、`rtproxy.js` / `iv8`、`code.js` / `code_iv8.py`、`test.py` 之间的严格职责边界
-- `references/iv8-runtime-guide.md`：**可选 Python `iv8`（C++ V8 + BOM/DOM/CSSOM）运行时接入、选型矩阵（Node vs `iv8` 社区版/Pro）、Trace 证据映射闭环与能力边界止损规则**
+- `references/iv8-runtime-guide.md`：**可选 Python `iv8`（社区版，C++ V8 + BOM/DOM/CSSOM）运行时接入、选型矩阵（Node vs `iv8`）、Trace 证据映射闭环与能力边界止损规则**
 - `references/scope-rules.md`：任务作用范围与文件改动边界
 - `references/progress-checklist.md`：`补环境进展清单.md` 的标准结构与 Checkpoint 写法
 
