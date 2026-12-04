@@ -220,12 +220,25 @@ tool(
 tool(
   "browser_stop",
   "Stop chrome for the session: SIGTERM -> grace -> SIGKILL the whole process " +
-  "group, then wait for jsonl sizes to settle (non-blocking async). Returns rc/exit_path/file stats.",
+  "group, then wait for jsonl sizes to settle (non-blocking async). Returns compact " +
+  "fixed-budget confirmation (action_completed, rc, exit_path, total_files, total_bytes, " +
+  "by_category, source_files, bounded files summary). Pass include_files=true / max_files to inspect more files.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       grace_ms: { type: "integer", default: 3000 },
+      include_files: {
+        type: "boolean",
+        default: false,
+        description: "include per-request http_packet/*.json and extra files in the returned files array (still capped by max_files)",
+      },
+      max_files: {
+        type: "integer",
+        default: 25,
+        maximum: 200,
+        description: "max file entries returned in files[] to prevent output overflow (default 25, max 200)",
+      },
     },
   },
 )(async function browserStop(this: void, args: Args, mgr?: SessionManager): Promise<Record<string, any>> {
@@ -233,7 +246,10 @@ tool(
   const s = sessionOf(args, m);
   if (s.state !== STATE_RUNNING && s.state !== STATE_LAUNCHING && s.state !== STATE_CRASHED) {
     return makeResult({
-      session_id: s.session_id, state: s.state, note: "not running",
+      session_id: s.session_id,
+      action_completed: true,
+      state: s.state,
+      note: "not running",
     });
   }
   dropCdp(s);
@@ -245,11 +261,32 @@ tool(
   }
   await chromeMod.waitSilentAsync(s.trace_root, 1.0, 10.0);
   m.setState(s, STATE_STOPPED);
-  const files: Array<Record<string, any>> = [];
+
+  const includeFiles = !!args["include_files"];
+  const maxFiles = Math.min(Math.max(Number(args["max_files"] ?? 25), 0), 200);
+  const allFiles: Array<Record<string, any>> = [];
+  const byCategory: Record<string, { count: number; bytes: number }> = {};
+  const addCat = (cat: string, bytes: number) => {
+    if (!byCategory[cat]) byCategory[cat] = { count: 0, bytes: 0 };
+    byCategory[cat].count += 1;
+    byCategory[cat].bytes += bytes;
+  };
+  let totalFiles = 0;
+  let totalBytes = 0;
   let scriptCount = 0;
   let scriptBytes = 0;
   let evalCount = 0;
   let evalBytes = 0;
+
+  const classifyCategory = (rel: string): string => {
+    const first = rel.split(path.sep)[0] || "";
+    if (rel === "run.jsonl") return "domtrace";
+    if (["jscall", "http_packet", "blobs", "cookie", "storage", "event", "wasm", "entropy"].includes(first)) {
+      return first;
+    }
+    return "other";
+  };
+
   const walk = (dir: string) => {
     let names: string[];
     try {
@@ -275,6 +312,13 @@ tool(
         evalCount += 1;
         evalBytes += st.size;
       } else if (/\.(jsonl|bin|json)$/.test(fn)) {
+        const rel = path.relative(s.trace_root, p);
+        const cat = classifyCategory(rel);
+        totalFiles += 1;
+        totalBytes += st.size;
+        addCat(cat, st.size);
+        const isPerPacketJson = cat === "http_packet" && fn.endsWith(".json");
+        if (!includeFiles && isPerPacketJson) continue;
         let lines: number | null = 0;
         let linesSkipped: string | undefined;
         if (fn.endsWith(".bin") || fn.endsWith(".json")) {
@@ -289,8 +333,8 @@ tool(
             continue;
           }
         }
-        files.push({
-          path: p,
+        allFiles.push({
+          path: rel,
           bytes: st.size,
           lines,
           ...(linesSkipped ? { lines_skipped: linesSkipped } : {}),
@@ -299,11 +343,22 @@ tool(
     }
   };
   walk(s.trace_root);
+  // Largest / most important trace files first; strictly cap to maxFiles so browser_stop NEVER overflows!
+  allFiles.sort((a, b) => (b["bytes"] as number) - (a["bytes"] as number));
+  const boundedFiles = allFiles.slice(0, maxFiles);
+  const inventoryTruncated = totalFiles > boundedFiles.length;
+
   return makeResult({
     session_id: s.session_id,
+    action_completed: true,
+    state: STATE_STOPPED,
     rc,
     exit_path: exitPath,
-    files,
+    total_files: totalFiles,
+    total_bytes: totalBytes,
+    by_category: byCategory,
+    inventory_truncated: inventoryTruncated,
+    files: boundedFiles,
     source_files: {
       script_count: scriptCount,
       script_bytes: scriptBytes,
@@ -312,7 +367,7 @@ tool(
       total_count: scriptCount + evalCount,
       total_bytes: scriptBytes + evalBytes,
     },
-  });
+  }, { traceRoot: s.trace_root, toolName: "browser_stop" });
 });
 
 function countLines(p: string): number {

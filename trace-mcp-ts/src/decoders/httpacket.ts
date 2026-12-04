@@ -84,6 +84,7 @@ export function indexRowToFlow(rec: Rec): Rec {
   row["req_bytes"] = rec["requestBytes"] ?? rec["postBytes"];
   row["resp_bytes"] = rec["bytes"] ?? rec["responseBytes"];
   row["body_sha256"] = rec["responseSha256"];
+  if (rec["requestKind"]) row["request_kind"] = rec["requestKind"];
   row["origin"] = "urlloader";
   return row;
 }
@@ -105,6 +106,7 @@ export function indexRowToCompactFlow(rec: Rec): Rec {
   if (rec["bytes"] !== undefined || rec["responseBytes"] !== undefined) {
     out["resp_bytes"] = rec["bytes"] ?? rec["responseBytes"];
   }
+  if (rec["requestKind"]) out["request_kind"] = rec["requestKind"];
   if (rec["contentType"]) out["content_type"] = rec["contentType"];
   if (rec["fromCache"]) out["from_cache"] = true;
   if (rec["fromServiceWorker"]) out["from_service_worker"] = true;
@@ -385,6 +387,54 @@ export function resolveResponseBodyBuffer(pkt: Rec, rb: Rec): {
   return { buf: null, text: null, base64Raw: b64, decompressedFrom: null };
 }
 
+export function sliceUtf8Bytes(str: string, maxBytes: number): {
+  text: string;
+  returnedBytes: number;
+  totalBytes: number;
+  truncated: boolean;
+} {
+  const buf = Buffer.from(str, "utf8");
+  const totalBytes = buf.length;
+  if (totalBytes <= maxBytes) {
+    return { text: str, returnedBytes: totalBytes, totalBytes, truncated: false };
+  }
+  let cut = Math.max(0, maxBytes);
+  while (cut > 0 && (buf[cut] & 0xc0) === 0x80) {
+    cut--;
+  }
+  return {
+    text: buf.subarray(0, cut).toString("utf8"),
+    returnedBytes: cut,
+    totalBytes,
+    truncated: cut < totalBytes,
+  };
+}
+
+function sliceBase64Aligned(b64: string, maxBytes: number): {
+  base64: string;
+  returnedChars: number;
+  totalChars: number;
+  truncated: boolean;
+} {
+  const totalChars = b64.length;
+  if (totalChars <= maxBytes) {
+    return { base64: b64, returnedChars: totalChars, totalChars, truncated: false };
+  }
+  const cut = Math.max(0, Math.floor(maxBytes / 4) * 4);
+  return {
+    base64: b64.slice(0, cut),
+    returnedChars: cut,
+    totalChars,
+    truncated: cut < totalChars,
+  };
+}
+
+export interface PacketDetailOptions {
+  requestBodyMode?: BodyMode;
+  requestBodyMaxBytes?: number;
+  saveRequestTo?: string;
+}
+
 export function packetDetail(
   traceRoot: string,
   indexRec: Rec,
@@ -392,8 +442,14 @@ export function packetDetail(
   bodyMaxBytes = 16384,
   bodyMode?: BodyMode,
   saveTo?: string,
+  opts?: PacketDetailOptions,
 ): Rec {
   const mode: BodyMode = bodyMode ?? (includeBody ? "text" : "none");
+  const reqBodyMode: BodyMode = opts?.requestBodyMode ?? "text";
+  const reqMaxBytes = Math.min(
+    Math.max(opts?.requestBodyMaxBytes !== undefined ? opts.requestBodyMaxBytes : bodyMaxBytes, 0),
+    65536,
+  );
   const detail = indexRowToCompactFlow(indexRec);
   const pkt = readPacket(traceRoot, String(indexRec["file"] || ""));
   if (pkt !== null) {
@@ -416,14 +472,70 @@ export function packetDetail(
     };
     const pObj: Rec = {};
     if (params["query"]) pObj["query"] = params["query"];
-    if (params["postText"]) pObj["post_text"] = String(params["postText"]).slice(0, bodyMaxBytes);
-    if (params["postJson"] !== undefined) pObj["post_json"] = params["postJson"];
-    if (params["postForm"]) pObj["post_form"] = params["postForm"];
+
+    // F2: Explicit request body control (text|base64|none|save) + UTF-8 byte-safe slicing + mandatory truncation metadata
+    const hasPostText = typeof params["postText"] === "string" && (params["postText"] as string).length > 0;
+    const hasPostBody = typeof params["postBody"] === "string" && (params["postBody"] as string).length > 0;
+    const hasPostB64 = typeof params["postBodyBase64"] === "string" && (params["postBodyBase64"] as string).length > 0;
+    const rawPostStr = hasPostText
+      ? String(params["postText"])
+      : (hasPostBody ? String(params["postBody"]) : null);
+    const rawPostBuf: Buffer | null = hasPostB64
+      ? Buffer.from(String(params["postBodyBase64"]), "base64")
+      : (rawPostStr !== null ? Buffer.from(rawPostStr, "utf8") : null);
+    const declaredPostBytes = typeof params["postBytes"] === "number" ? (params["postBytes"] as number) : null;
+    const totalPostBytes = declaredPostBytes ?? (rawPostBuf ? rawPostBuf.length : 0);
+
     if (params["postBytes"] !== undefined) pObj["post_bytes"] = params["postBytes"];
     if (params["postSha256"]) pObj["post_sha256"] = params["postSha256"];
-    if (params["postBody"] && !params["postText"]) pObj["post_body"] = String(params["postBody"]).slice(0, bodyMaxBytes);
-    if (params["postBodyBase64"] && mode === "base64") {
-      pObj["post_body_base64"] = String(params["postBodyBase64"]).slice(0, bodyMaxBytes);
+    if (rawPostBuf !== null || declaredPostBytes !== null) {
+      pObj["post_total_bytes"] = totalPostBytes;
+      pObj["request_body_mode"] = reqBodyMode;
+    }
+
+    if (reqBodyMode === "save" && rawPostBuf !== null) {
+      const reqKey = String(indexRec["requestId"] || "req").replace(/[^a-zA-Z0-9_.-]/g, "_");
+      const outPath = opts?.saveRequestTo
+        ? path.resolve(opts.saveRequestTo)
+        : path.join(traceRoot, "_saved_bodies", `${reqKey}_req.bin`);
+      fs.mkdirSync(path.dirname(outPath), { recursive: true });
+      fs.writeFileSync(outPath, rawPostBuf);
+      pObj["post_saved_path"] = outPath;
+      pObj["post_saved_bytes"] = rawPostBuf.length;
+      pObj["post_text_truncated"] = false;
+      pObj["post_returned_bytes"] = 0;
+    } else if (reqBodyMode === "base64" && rawPostBuf !== null) {
+      const fullB64 = hasPostB64 ? String(params["postBodyBase64"]) : rawPostBuf.toString("base64");
+      const sl = sliceBase64Aligned(fullB64, reqMaxBytes);
+      pObj["post_body_base64"] = sl.base64;
+      pObj["post_base64_truncated"] = sl.truncated;
+      pObj["post_returned_bytes"] = Math.floor(sl.returnedChars * 3 / 4);
+      pObj["post_text_truncated"] = sl.truncated;
+    } else if (reqBodyMode === "text") {
+      if (hasPostText) {
+        const sl = sliceUtf8Bytes(String(params["postText"]), reqMaxBytes);
+        pObj["post_text"] = sl.text;
+        pObj["post_text_truncated"] = sl.truncated || (declaredPostBytes !== null && sl.returnedBytes < declaredPostBytes);
+        pObj["post_returned_bytes"] = sl.returnedBytes;
+      } else if (hasPostBody) {
+        const sl = sliceUtf8Bytes(String(params["postBody"]), reqMaxBytes);
+        pObj["post_body"] = sl.text;
+        pObj["post_text_truncated"] = sl.truncated || (declaredPostBytes !== null && sl.returnedBytes < declaredPostBytes);
+        pObj["post_returned_bytes"] = sl.returnedBytes;
+      }
+      if (params["postJson"] !== undefined) {
+        if (params["postJson"] !== null && typeof params["postJson"] === "string") {
+          const sl = sliceUtf8Bytes(String(params["postJson"]), reqMaxBytes);
+          pObj["post_json"] = sl.text;
+          if (sl.truncated) pObj["post_json_truncated"] = true;
+        } else {
+          pObj["post_json"] = params["postJson"];
+        }
+      }
+      if (params["postForm"]) pObj["post_form"] = params["postForm"];
+    } else if (reqBodyMode === "none" && (rawPostBuf !== null || declaredPostBytes !== null)) {
+      pObj["post_text_truncated"] = false;
+      pObj["post_returned_bytes"] = 0;
     }
     detail["params"] = pObj;
     detail["timing"] = {
@@ -474,13 +586,18 @@ export function packetDetail(
         body["saved_bytes"] = outBuf.length;
       } else if (mode === "base64") {
         const b64Out = resolved.base64Raw ?? (resolved.buf ? resolved.buf.toString("base64") : "");
-        body["base64"] = b64Out.slice(0, bodyMaxBytes);
-        body["base64_truncated"] = b64Out.length > bodyMaxBytes;
+        const sl = sliceBase64Aligned(b64Out, bodyMaxBytes);
+        body["base64"] = sl.base64;
+        body["base64_truncated"] = sl.truncated;
+        body["returned_chars"] = sl.returnedChars;
       } else {
-        // mode === "text": 单份明文输出（消除原 text + decompressed_text + base64 + decoded_preview 3x 重复）
+        // mode === "text": 单份明文输出（按 UTF-8 字节边界安全截断）
         if (resolved.text !== null) {
-          body["text"] = resolved.text.slice(0, bodyMaxBytes);
-          body["text_truncated"] = resolved.text.length > bodyMaxBytes;
+          const sl = sliceUtf8Bytes(resolved.text, bodyMaxBytes);
+          body["text"] = sl.text;
+          body["text_truncated"] = sl.truncated;
+          body["returned_bytes"] = sl.returnedBytes;
+          body["text_total_bytes"] = sl.totalBytes;
           body["text_total_chars"] = resolved.text.length;
         } else {
           body["text"] = null;

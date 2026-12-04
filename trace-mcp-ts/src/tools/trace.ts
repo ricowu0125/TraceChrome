@@ -36,11 +36,13 @@ function logPaths(s: Session, log: string): string[] {
 }
 
 interface CachedFileSummary {
+  cache_version?: number;
   size: number;
   mtimeMs: number;
   lines: number;
   invalid_lines: number;
   type_histogram: Record<string, number>;
+  source_histogram?: Record<string, number>;
   pid_set: number[];
   ts_range: [number, number] | null;
   last_seq: number | null;
@@ -53,6 +55,8 @@ interface CachedFileSummary {
     slowest: Rec[];
   };
 }
+
+const SUMMARY_CACHE_VERSION = 2;
 
 function writeJsonAtomic(filePath: string, data: unknown): void {
   const tmp = `${filePath}.tmp.${process.pid}.${crypto.randomBytes(4).toString("hex")}`;
@@ -67,13 +71,16 @@ function writeJsonAtomic(filePath: string, data: unknown): void {
 function summarizeFileStreamingCached(
   traceRoot: string,
   filePath: string,
-  isJscall: boolean,
+  logName: string,
   cacheObj: Record<string, CachedFileSummary>,
 ): { summary: CachedFileSummary; dirty: boolean } {
+  const isJscall = logName === "jscall";
+  const isEntropy = logName === "entropy";
   const st = fs.statSync(filePath);
   const key = relPath(filePath, traceRoot);
   const prev = cacheObj[key];
-  if (prev && prev.size === st.size && prev.mtimeMs === st.mtimeMs &&
+  if (prev && prev.cache_version === SUMMARY_CACHE_VERSION &&
+      prev.size === st.size && prev.mtimeMs === st.mtimeMs &&
       (!isJscall || prev.call_stats !== undefined)) {
     return { summary: prev, dirty: false };
   }
@@ -81,6 +88,7 @@ function summarizeFileStreamingCached(
   let lines = 0;
   let invalid = 0;
   const hist: Record<string, number> = {};
+  const sourceHist: Record<string, number> = {};
   const pids = new Set<number>();
   let tsMin: number | null = null;
   let tsMax: number | null = null;
@@ -93,7 +101,7 @@ function summarizeFileStreamingCached(
   let exceptions = 0;
   const slowest: Array<{ dur: number; rec: Rec }> = [];
 
-  const filePid = pidFromFilename(filePath, isJscall ? "jscall" : "domtrace");
+  const filePid = pidFromFilename(filePath, logName);
   if (filePid !== null) pids.add(filePid);
 
   streamLines(filePath, (line) => {
@@ -111,7 +119,14 @@ function summarizeFileStreamingCached(
       invalid += 1;
       return;
     }
-    const t = String(rec["type"] || "unknown");
+    const rawType = typeof rec["type"] === "string" && rec["type"].length > 0 ? rec["type"] : null;
+    const rawSource = typeof rec["source"] === "string" && rec["source"].length > 0 ? rec["source"] : null;
+    if (rawSource) {
+      sourceHist[rawSource] = (sourceHist[rawSource] || 0) + 1;
+    }
+    // F3: entropy records carry `source` (Date.now / Math.random / crypto.randomUUID / ...) without `type`;
+    // keep `type_histogram` semantically accurate ("entropy" instead of "unknown") AND expose `source_histogram`.
+    const t = rawType || (isEntropy && rawSource ? "entropy" : (rawSource || "unknown"));
     hist[t] = (hist[t] || 0) + 1;
     if (t === "jscall_degraded" || t === "jscall_overflow") {
       degraded = true;
@@ -148,11 +163,13 @@ function summarizeFileStreamingCached(
   });
 
   const summary: CachedFileSummary = {
+    cache_version: SUMMARY_CACHE_VERSION,
     size: st.size,
     mtimeMs: st.mtimeMs,
     lines,
     invalid_lines: invalid,
     type_histogram: hist,
+    ...(Object.keys(sourceHist).length > 0 ? { source_histogram: sourceHist } : {}),
     pid_set: [...pids].sort((a, b) => a - b),
     ts_range: tsMin !== null && tsMax !== null ? [tsMin, tsMax] : null,
     last_seq: lastSeq,
@@ -218,6 +235,7 @@ tool(
     let totalBytes = 0;
     let totalInvalid = 0;
     const typeHist = new Map<string, number>();
+    const sourceHist = new Map<string, number>();
     let pids: number[] = [];
     let tsRange: number[] | null = null;
     let lastSeq: number | null = null;
@@ -227,7 +245,7 @@ tool(
     for (const p of paths) {
       let res: { summary: CachedFileSummary; dirty: boolean };
       try {
-        res = summarizeFileStreamingCached(s.trace_root, p, name === "jscall", summaryCache);
+        res = summarizeFileStreamingCached(s.trace_root, p, name, summaryCache);
       } catch {
         continue;
       }
@@ -243,6 +261,11 @@ tool(
       }
       for (const [k, v] of Object.entries(sub.type_histogram)) {
         typeHist.set(k, (typeHist.get(k) || 0) + v);
+      }
+      if (sub.source_histogram) {
+        for (const [k, v] of Object.entries(sub.source_histogram)) {
+          sourceHist.set(k, (sourceHist.get(k) || 0) + v);
+        }
       }
       const union = new Set([...pids, ...sub.pid_set]);
       pids = [...union].sort((a, b) => a - b);
@@ -280,11 +303,16 @@ tool(
     [...typeHist.entries()]
       .sort((a, b) => b[1] - a[1])
       .forEach(([k, v]) => { histEntry[k] = v; });
+    const sourceEntry: Rec = {};
+    [...sourceHist.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .forEach(([k, v]) => { sourceEntry[k] = v; });
     const entry: Rec = {
       lines: totalLines,
       bytes: totalBytes,
       invalid_lines: totalInvalid,
       type_histogram: histEntry,
+      ...(Object.keys(sourceEntry).length > 0 ? { source_histogram: sourceEntry } : {}),
       pid_set: pids,
       ts_range: tsRange,
       last_seq: lastSeq,
@@ -767,9 +795,9 @@ tool(
   const limit = clampLimit(args["limit"]);
   const startOffsets = (cur["offsets"] || {}) as Rec;
   const matched: Rec[] = [];
-  let totalSeen = 0;
+  let scannedLines = 0;
   const scanBudget = 200000; // 单次扫描行预算（防大文件全扫卡顿）
-  const committed: Rec = { ...startOffsets };
+  // F1: 分离 scannedOffsets（已扫描推进位置）与 lookahead 回退（仅在读到第 limit+1 条匹配项时回退到其起点）
   const nextOffsets: Rec = { ...startOffsets };
   let truncatedByBudget = false;
   let stopAll = false;
@@ -808,12 +836,12 @@ tool(
     }
 
     streamLines(p, (line, off, lineEnd) => {
-      totalSeen += 1;
-      if (totalSeen > scanBudget) {
+      if (scannedLines >= scanBudget) {
         truncatedByBudget = true;
         stopAll = true;
         return false;
       }
+      scannedLines += 1;
       const rec = jsonlDec.parseLine(line);
       nextOffsets[p] = lineEnd;
       if (rec === null) return;
@@ -945,18 +973,14 @@ tool(
           })()
         : compactRecord(enriched, relPath(p, s.trace_root), off, maxBytesPerField);
       matched.push(item);
-      if (matched.length <= limit) {
-        committed[p] = lineEnd;
-      } else {
-        nextOffsets[p] = committed[p];
+      if (matched.length > limit) {
+        // F1: 仅在命中下一页 lookahead（第 limit+1 条匹配）时把游标定位到该匹配行起点，
+        // 避免丢弃它；若只是扫描预算耗尽，保留 nextOffsets 的真实扫描推进位置！
+        nextOffsets[p] = off;
         stopAll = true;
         return false;
       }
     }, off0);
-  }
-  if (truncatedByBudget && matched.length <= limit) {
-    for (const k of Object.keys(nextOffsets)) delete nextOffsets[k];
-    Object.assign(nextOffsets, committed);
   }
 
   const hasMore = matched.length > limit;
@@ -969,12 +993,17 @@ tool(
       until_seq: untilSeq !== undefined ? untilSeq : null,
     });
   }
+  const cursorAdvanced = cursorOut !== null &&
+    JSON.stringify(nextOffsets) !== JSON.stringify(startOffsets);
   return makeResult({
     session_id: s.session_id,
     log,
     records: page,
     next_cursor: cursorOut,
-    total_matching_est: matched.length,
+    total_matching_est: page.length,
+    scanned_lines: scannedLines,
+    scan_limited: truncatedByBudget,
+    cursor_advanced: cursorAdvanced,
     truncated: !!(hasMore || truncatedByBudget),
   }, { traceRoot: s.trace_root, toolName: "get_records" });
 });

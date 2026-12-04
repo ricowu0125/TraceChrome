@@ -1,6 +1,6 @@
-# TraceChrome MCP 与全通道日志取证手册（`v0.6.0` · 34 工具）
+# TraceChrome MCP 与全通道日志取证手册（`v0.7.0` · 35 工具）
 
-本文档指导 Agent 如何通过 **TraceChrome MCP（`v0.6.0`，34 个工具）** 采集并精准查询真实 Chromium `149.0.7796.0`（macOS arm64）内核级跟踪证据，彻底替代传统手工抓包与外挂浏览器重放方式。
+本文档指导 Agent 如何通过 **TraceChrome MCP（`v0.7.0`，35 个工具）** 采集并精准查询真实 Chromium `149.0.7796.0`（macOS arm64）内核级跟踪证据，彻底替代传统手工抓包与外挂浏览器重放方式。
 
 ---
 
@@ -74,11 +74,11 @@
 - **7 档 `trace_profile`**：
   - `minimal`：仅 DOM `get`/`set`
   - `dom`：DOM + event + storage + cookie
-  - `jscall`（默认）：`dom` + JS 调用树 + 字典 + 源码落盘
+  - `jscall`：`dom` + JS 调用树 + 字典 + 源码落盘
   - `jscall-opcode`：`jscall` + V8 逐条字节码（体积巨大，务必配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定脚本）
   - `wasm`：`jscall` + Wasm dump/insn/calls
-  - `network`：`jscall` + URLLoader 原始报文（16MB 自动解压）+ WebSocket
-  - `full`：除逐字节码外的**全部通道** + `entropy` + `exception_throw` + `reflect`/`intl` + 全量 `MOZ_DOM_TRACE_UNFILTER` 豁免
+  - `network`：`jscall` + URLLoader 原始报文（16MB 自动解压 + `requestKind` 来源分类）+ WebSocket
+  - `full`（**默认**）：除逐字节码外的**全部通道** + `entropy` + `exception_throw` + `reflect`/`intl` + 全量 `MOZ_DOM_TRACE_UNFILTER` 豁免
 
 ### 2. 关键 `extra_env` 调优参数（仅在 `browser_start` 启动期生效）
 | 变量名 | 默认值 | 什么时候需要调整 |
@@ -98,19 +98,21 @@
 
 ### 3. 等待与优雅停止
 - 不要盲目 `sleep`：用 `wait_for(condition={"total_flow_count": 5, "trace_idle_ms": 2000}, match_mode="all", timeout_ms=20000)` 等待流量与日志稳定（亦支持 `new_flow_count` 统计相对增量）。
-- 采样结束调用 `browser_stop()`（发送 `SIGTERM` 触发内核 `atexit` 冲刷全部异步挂起队列、槽位与 `call_aggregate` 桶；大文件 `>32MB` 跳过逐行计数保证 `<100ms` 返回）。
+- 采样结束调用 `browser_stop(include_files=false, max_files=25)`（发送 `SIGTERM` 触发内核 `atexit` 冲刷全部异步挂起队列、槽位与 `call_aggregate` 桶；固定预算返回 `action_completed: true`、`total_files`、`total_bytes` 与 `by_category`，大目录绝不溢出）。
 
 ---
 
-## 三、`v0.6.0` 34 工具小输出优先取证范式
+## 三、`v0.7.0` 35 工具小输出优先取证范式
 
-严格遵循：**`get_summary` → 高阶聚合/专查（`get_api_footprint` / `list_scripts` / `search_all` / `get_exceptions` / `get_messages` / `get_http_flows` / `get_canvas_sequences` / `get_decision_probe`）→ 单条钻取（`get_call_detail` / `get_calls_by_func` / `get_request_detail` / `get_script_source` / `get_blob` / `get_records`）**。
+严格遵循：**`get_summary` → 高阶聚合/专查（`get_api_footprint` / `get_object_detail` / `list_scripts` / `search_all` / `get_exceptions` / `get_messages` / `get_http_flows` / `get_canvas_sequences` / `get_decision_probe`）→ 单条钻取（`get_call_detail` / `get_calls_by_func` / `get_request_detail` / `get_script_source` / `get_blob` / `get_records`）**。
 
 ### 1. 全局概览与资产盘点
 - **`get_summary(log="all")`**
-  - 流式 O(1) 内存扫描 + 侧车缓存（`_mcp_summary_cache.json`，重复查询 `<5ms`，`>16MB` `.bin` O(1) stat 推算槽数），返回全通道行数/字节、`degraded` 降级状态、`http_packet` 汇总、全部 **`realms`** 以及 **`worker_instances`**。
+  - 流式 O(1) 内存扫描 + v2 侧车缓存（`_mcp_summary_cache.json`，重复查询 `<5ms`，`>16MB` `.bin` O(1) stat 推算槽数），返回全通道行数/字节、`entropy` 的 **`source_histogram`**、`degraded` 降级状态、`http_packet` 汇总、全部 **`realms`** 以及 **`worker_instances`**。
 - **`get_api_footprint(pid?, context_id?, realm_kind?, url_contains?, include_workers_of?, include_samples?, limit_per_realm=200, cursor?)`**
   - 服务端流式聚合唯一 `(interface, member, type)` 调用面（含 `include_workers_of` 合并 Worker 与 `next_cursor` 真分页）。
+- **`get_object_detail(object_id?, interface?, pid?, limit=50)`**（`v0.7.0` 新增）
+  - 面向已停止会话的离线宿主对象详情查询：汇聚 `created_by`、`owner`、访问成员、`reflect` 反射观测证据（`getPrototypeOf`/`getOwnPropertyDescriptor`/`ownKeys`/`instanceof`/`toString`）与 `instrumented_interfaces.json` WebIDL 声明成员，并以显式 `coverage` 字段标注哪些面已采集、哪些为 `not_collected`。
 - **`list_scripts(kind?, url_contains?, parent_document_url?, context_id?, trigger_func_id?, pid?, realm_kind?)`** + **`get_script_source(sha256|func_id|url_contains, byte_range | around_col | line_range, trim_leading_whitespace?)`**
   - `list_scripts` 提供 `1 → N` 源码溯源并支持按 `parent_document_url`/`context_id`/`trigger_func_id` 精确过滤；大单行脚本直接用 `byte_range` / `around_col`。
 - **`search_all(query, regex=false, case_insensitive=false, logs?, pid?, since_seq?, until_seq?, limit=50, export_path?)`**（`v0.6.0` 新增）
@@ -118,8 +120,9 @@
 - **`snapshot_scripts` & `diff_sessions`**
 
 ### 2. 请求链、跨 Realm 通信与调用树因果定位
-- **`get_http_flows(filters?: {url_contains, url_regex, method, status, origin_call_id}, mode="compact"|"full", fields?, where?, limit?)`** & **`get_request_detail(request_key, body="text"|"base64"|"none"|"save", save_to?, fields?)`**
-  - `get_http_flows` 支持 `url_regex` 正则匹配与执行/创建者 Realm 分离；`get_request_detail` 自动标注高熵不可读响应体 `encrypted_body: true`。
+- **`get_http_flows(filters?: {url_contains, url_regex, method, status, origin_call_id}, mode="compact"|"full", fields?, where?, limit?)`** & **`get_request_detail(request_key, body="text"|"base64"|"none"|"save", request_body="text"|"base64"|"none"|"save", request_body_max_bytes?, save_to?, save_request_to?, fields?)`**
+  - `get_http_flows` 透传内核 `request_kind`（`navigation`/`fetch_or_xhr`/`script`/`browser_or_background` 等）与 `correlation_confidence`/`correlation_missing_reason`，支持 `url_regex` 与执行/创建者 Realm 分离；
+  - `get_request_detail` 对 POST 请求体提供独立 `request_body` 模式与 UTF-8 码点安全切片，始终返回 `post_text_truncated`/`post_returned_bytes`/`post_total_bytes`/`post_sha256`（大载荷可用 `request_body="save"` 完整落盘），并对高熵响应标注 `encrypted_body: true`。
 - **`get_messages(pid?, channel?, direction?, data_event?, since_seq?, until_seq?, time_range?, include_payload=false, max_preview_bytes=140, include_failed=true, limit?)`**
   - 严格通道+Origin 匹配与 `eventId` 去重，支持按 `data_event`/`channel`/`direction`/`since_seq`..`until_seq` 精确筛选及 `include_payload=true` 取完整消息载荷。
 - **`get_roots` / `get_root_causes`** & **`get_call_tree`** & **`get_call_detail(pid, call_id, direction?, ancestors?, max_ancestors=20, include_exceptions=true, source_context_lines=5)`** & **`get_calls_by_func(func_id, pid?, min_duration_us?, since_seq?, until_seq?, exception_only?, limit=100)`**（`v0.6.0` 新增）
@@ -132,9 +135,9 @@
 ### 3. 二进制样本、渲染/音频序列与全通道真值查询
 - **`get_blob(full_ref?, list=false, min_nonzero?, verify_sha256?, format="summary"|"typed"|"hex"|"base64", dtype?, offset=0, limit=256)`**
   - 省略 `full_ref` 或传 `list=true` 可枚举全部 `blobs/*.bin`（支持 `min_nonzero` 过滤非空样本）；传 `verify_sha256` 可服务端校验哈希。
-- **`get_canvas_sequences(kind="all"|"canvas2d"|"webgl"|"webaudio", pid?, draw_sequence_id?, include_ops=false, limit=50)`**
+- **`get_canvas_sequences(kind="all"|"canvas2d"|"webgl"|"webaudio", pid?, draw_sequence_id?, include_ops=false, limit=50)`**（分离真实 `canvas_object_id`/`canvas_class` 与 `context_object_id`，跨 2D/OffscreenCanvas/WebGL 解析画布宿主，WebAudio 使用 `owner_object_id`）
 - **`get_records(log, mode="compact"|"raw"|"aggregate"|"timeline", since_seq?, until_seq?, filters?, group_by?, where?, fields?, exclude_fields?, max_bytes_per_field?, cursor?, limit?)`**
-  - 全流式扫描 + `_mcp_seq_index.json` 字节偏移索引（大文件 `since_seq` 毫秒级跳转）；
+  - 全流式扫描 + `_mcp_seq_index.json` 字节偏移索引 + 稀疏过滤游标推进（返回 `scanned_lines`/`scan_limited`/`cursor_advanced`，空命中不原地停滞）；
   - `filters` 支持 `interface` 通配符（如 `"GPU*"`）、`interfaces`、`exclude_interfaces`、`members`、`since_seq`/`until_seq`、`worker_instance_id`、`exception_name`、`stack_func`、`stack_col_gte`/`stack_col_lte`；
   - 支持 `exclude_fields`（如 `["stack","thisObj"]`）、`where.*.contains` 对对象值自动序列化匹配、以及 `max_bytes_per_field: 0` 在 `compact` 模式下也不截断值；
   - `promise_settle` 携带 `registered_by_call_id`/`registered_at_seq`/`register_stack`，配套 `.then()` 回调在 `jscall` 携带 `async_origin_call_id`/`async_promise_id`。

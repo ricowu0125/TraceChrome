@@ -8,7 +8,7 @@
 
 TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱运行时分析的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
 
-编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.6.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.6.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.6.0) 下载。
+编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.7.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0) 下载。
 
 ---
 
@@ -16,9 +16,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 | 路径 | 作用 |
 |---|---|
-| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.6.0`，提供 **34 个工具**：多 Agent 并发隔离与默认有头模式、流式 GB 级日志摘要/索引查询、启动/停止浏览器、CDP 导航与 `preload_script`、`eval_js`、调用树/根调度/祖先回溯与按 `func_id` 查调用、跨 7 类日志流式正则检索 `search_all`、按 Realm+Worker 聚合宿主 API 调用面与分页、脚本 `1→N` 溯源与字节切片、二进制 Blob 列举/验签/解码、`Canvas/WebGL/WebAudio` 序列分组、决策前后宿主探针、异常去重、跨会话 diff、postMessage 关联、网络/Wasm 跟踪读取） |
-| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 34 工具取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、离线流式 `scripts/trace_query.py`、21 份标准 DOM/BOM 语义卡与证据门禁） |
-| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 34 个工具完整使用手册 |
+| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.7.0`，提供 **35 个工具**：多 Agent 并发隔离与默认有头模式、流式 GB 级日志摘要/稀疏游标索引查询、启动/固定预算停止浏览器、CDP 导航与 `preload_script`、`eval_js`、调用树/根调度/祖先回溯与按 `func_id` 查调用、离线宿主对象详情 `get_object_detail`、跨 7 类日志流式正则检索 `search_all`、按 Realm+Worker 聚合宿主 API 调用面与分页、脚本 `1→N` 溯源与字节切片、二进制 Blob 列举/验签/解码、`Canvas/WebGL/WebAudio` 序列分组、决策前后宿主探针、异常去重、跨会话 diff、postMessage 关联、带 `request_kind`/独立 POST 正文模式的网络/Wasm 跟踪读取） |
+| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 35 工具取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、离线流式 `scripts/trace_query.py`、21 份标准 DOM/BOM 语义卡与证据门禁） |
+| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 35 个工具完整使用手册 |
 
 ---
 
@@ -26,9 +26,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 在 Apple Silicon Mac（macOS 12+，Node 18+）上，只需下载 Release 中的 `Chromium.app` 并构建 `trace-mcp-ts` 即可启动服务。
 
-### 1. 下载并准备 `Chromium.app`（当前版本：`v0.6.0`）
+### 1. 下载并准备 `Chromium.app`（当前版本：`v0.7.0`）
 
-从 [GitHub Releases (`v0.6.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.6.0) 下载 `TraceChromium-v0.6.0-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`（包内 `Chromium.app/Contents/TraceChrome-VERSION.txt` 可查看当前构建版本信息）。
+从 [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0) 下载 `TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`（包内 `Chromium.app/Contents/TraceChrome-VERSION.txt` 可查看当前构建版本信息）。
 
 > **注意**：
 > - 发行版仅带链接器 ad-hoc 签名，未公证；首次运行前若被 macOS Gatekeeper 拦截，请执行：
@@ -406,6 +406,20 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 ## 五、版本更新记录（Changelog）
 
+### `v0.7.0`（2026-12-04，跨进程 JSONL 原子写盘与请求归因内核加固 + `trace-mcp-ts` 34 → 35 工具与 6 项取证缺陷修复）
+- **发行包**：`TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip`
+- **Chromium 内核加固**：
+  - **跨进程 `>16 KiB` 原子追加写盘（F5）**：`DOMTraceWriterService` 取消 libc 16 KiB 分块缓冲（`setvbuf(_IONBF)`），改为 `::flock(fd, LOCK_EX)` + 原始 `::write(fd, ...)` 循环原子写入，彻底消除多渲染进程并发写入 `>16 KiB` / `>64 KiB` 多字节 Unicode 记录时的行交错污染（双进程并发 76 KiB Unicode 压测 `invalid=0`）。
+  - **URLLoader 请求来源分类（L1）**：`http_packet/index.jsonl` 新增 `requestKind`（`navigation` / `script` / `worker` / `style` / `image` / `font` / `fetch_or_xhr` / `browser_or_background` / `subresource`），精准区分导航、子资源、JS `fetch`/XHR 与浏览器后台请求。
+- **`trace-mcp-ts v0.7.0`（34 → 35 工具）**：
+  - **新增工具 #35 `get_object_detail`（L2）**：面向已停止会话的离线宿主对象详情查询（汇总 `created_by`、`owner`、访问成员、`reflect` 反射证据与 `instrumented_interfaces.json` 声明成员，并以显式 `coverage` 字段区分 `observed_via_reflect` / `available` / `not_collected`，绝不猜测未采字段）。
+  - **F1 稀疏过滤分页游标推进**：修复 `get_records` 稀疏命中超过 200,000 行扫描预算时 `next_cursor` 原地停滞问题，新增 `scanned_lines`、`scan_limited` 与 `cursor_advanced`。
+  - **F2 请求体独立模式与截断元信息**：`get_request_detail` 新增独立 `request_body`（`"text"|"base64"|"none"|"save"`）、`request_body_max_bytes` 与 `save_request_to`，UTF-8 码点边界安全切片，始终输出 `post_text_truncated`、`post_returned_bytes`、`post_total_bytes`、`post_sha256`（及 `post_saved_path`）。
+  - **F3 熵源摘要精确分类**：`get_summary` 升级侧车缓存至 v2（自动失效旧缓存），对 `entropy` 通道按 `source` 输出 `source_histogram`（`Math.random` / `Date.now` / `performance.now` / `crypto.randomUUID` / `crypto.getRandomValues`），`type_histogram` 归类为 `entropy` 而非 `unknown`。
+  - **F4 Canvas/Context 对象 ID 分离**：`get_canvas_sequences` 跨 `HTMLCanvasElement.getContext` / `OffscreenCanvas.getContext` 追踪真实宿主画布 ID，分离 `canvas_object_id` 与 `context_object_id`（WebGL 同样解析宿主画布，未观测到则显式返回 `null` + `owner_resolution_reason`，WebAudio 改用 `owner_object_id`）。
+  - **F6 `browser_stop` 固定预算返回**：新增 `include_files`（默认 `false`）、`max_files`（默认 `25`）、`action_completed: true`、`total_files`、`total_bytes`、`by_category` 与 `inventory_truncated`，彻底消除大目录停止时 134KB+ 响应溢出。
+  - **L1 HTTP 关联置信度**：`get_http_flows` 透传 `request_kind` 并新增 `correlation_confidence`（`kernel_exact` / `inferred` / `none`）与 `correlation_missing_reason`。
+
 ### `v0.6.0`（2026-12-03，Chromium 内核异步 `jscall` 与 Promise 血缘升级 + `trace-mcp-ts` GB 级流式架构与 32 → 34 工具）
 - **发行包**：`TraceChromium-v0.6.0-149.0.7796.0-arm64-mac.zip`
 - **Chromium 内核升级**：
@@ -482,7 +496,7 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 TraceChrome is a macOS Apple Silicon browser distribution (`Chromium.app`) engineered for kernel-level browser behavior tracing, Web security research, and high-fidelity JavaScript runtime analysis, paired with a pure-Node MCP server (`trace-mcp-ts`) supporting both Streamable HTTP and stdio transports.
 
-Prebuilt macOS arm64 browser binaries (latest version: **`v0.6.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.6.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.6.0).
+Prebuilt macOS arm64 browser binaries (latest version: **`v0.7.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0).
 
 ---
 
@@ -490,9 +504,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.6.0`**, based on Ch
 
 | Path | Description |
 |---|---|
-| `trace-mcp-ts/` | Core MCP server (`v0.6.0`) with dual Streamable HTTP & stdio transports (**34 tools** covering multi-agent isolation, headed default, GB-scale streaming summary/indexing, browser lifecycle, minimal CDP navigation + `preload_script`, `eval_js`, causal call trees, root scheduling, ancestor & `func_id` queries, cross-log `search_all`, per-realm+worker host API footprints with cursor pagination, `1→N` script provenance & byte slicing, binary blob list/verify/decode, `Canvas/WebGL/WebAudio` sequence grouping, decision-window probes, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 34-tool TraceChrome MCP forensics loop, patched `assets/rtproxy.js` host observer, streaming `scripts/trace_query.py`, 21 standard DOM/BOM spec cards, and strict evidence gates) |
-| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 34-tool MCP manual |
+| `trace-mcp-ts/` | Core MCP server (`v0.7.0`) with dual Streamable HTTP & stdio transports (**35 tools** covering multi-agent isolation, headed default, GB-scale streaming summary/sparse-cursor indexing, fixed-budget `browser_stop`, minimal CDP navigation + `preload_script`, `eval_js`, causal call trees, root scheduling, ancestor & `func_id` queries, offline `get_object_detail`, cross-log `search_all`, per-realm+worker host API footprints with cursor pagination, `1→N` script provenance & byte slicing, binary blob list/verify/decode, `Canvas/WebGL/WebAudio` sequence grouping, decision-window probes, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket with `request_kind` & independent POST body modes, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
+| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 35-tool TraceChrome MCP forensics loop, patched `assets/rtproxy.js` host observer, streaming `scripts/trace_query.py`, 21 standard DOM/BOM spec cards, and strict evidence gates) |
+| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 35-tool MCP manual |
 
 ---
 
@@ -500,9 +514,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.6.0`**, based on Ch
 
 On Apple Silicon Macs (macOS 12+, Node 18+), download `Chromium.app` from GitHub Releases and build `trace-mcp-ts`.
 
-### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.6.0`)
+### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.7.0`)
 
-Download `TraceChromium-v0.6.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.6.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.6.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
+Download `TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
 
 > **Note**:
 > - The release binary uses linker ad-hoc signing and is not notarized. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
@@ -748,6 +762,20 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ---
 
 ## 5. Changelog
+
+### `v0.7.0` (2026-12-04, Cross-Process Atomic JSONL Writer & Request Kind Kernel Hardening + `trace-mcp-ts` 34 → 35 Tools & 6 Forensics Bugfixes)
+- **Release Archive**: `TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip`
+- **Chromium Kernel Hardening**:
+  - **Cross-Process Atomic `>16 KiB` JSONL Appends (F5)**: Disabled libc 16 KiB stdio chunking (`setvbuf(_IONBF)`) in `DOMTraceWriterService` and wrapped raw `::write(fd, ...)` loops with POSIX `::flock(fd, LOCK_EX)` / `LOCK_UN`, eliminating multi-process line interleaving on `>16 KiB` / `>64 KiB` Unicode payloads (`invalid=0` under concurrent 76 KiB multi-PID stress tests).
+  - **URLLoader Request Kind Classification (L1)**: Added `requestKind` (`navigation` / `script` / `worker` / `style` / `image` / `font` / `fetch_or_xhr` / `browser_or_background` / `subresource`) to `http_packet/index.jsonl`.
+- **`trace-mcp-ts v0.7.0` (34 → 35 Tools)**:
+  - **New Tool #35 `get_object_detail` (L2)**: Offline host-object inspection on closed sessions (`created_by`, `owner`, accessed members, `reflect` observations, `instrumented_interfaces.json` declared members, and explicit `coverage` flags distinguishing `observed_via_reflect` / `available` / `not_collected`).
+  - **F1 Sparse-Filter Cursor Progression**: Fixed `get_records` cursor stagnation past the 200k-line scan budget; added `scanned_lines`, `scan_limited`, and `cursor_advanced`.
+  - **F2 Independent Request Body Controls & Truncation Metadata**: Added `request_body` (`"text"|"base64"|"none"|"save"`), `request_body_max_bytes`, and `save_request_to` to `get_request_detail` with UTF-8 codepoint-safe byte slicing and mandatory `post_text_truncated`, `post_returned_bytes`, `post_total_bytes`, and `post_sha256`.
+  - **F3 Entropy Summary Classification**: Upgraded `_mcp_summary_cache.json` to v2; `get_summary` now emits `source_histogram` (`Math.random`, `Date.now`, `performance.now`, `crypto.randomUUID`, `crypto.getRandomValues`) and classifies entropy records under `type_histogram.entropy` instead of `unknown`.
+  - **F4 Canvas vs. Context Object ID Separation**: `get_canvas_sequences` resolves owning `HTMLCanvasElement` / `OffscreenCanvas` IDs across 2D & WebGL (`canvas_object_id !== context_object_id`), emits `null` + `owner_resolution_reason` when unseen, and uses `owner_object_id` for `webaudio`.
+  - **F6 Fixed-Budget `browser_stop`**: Added `include_files` (default `false`), `max_files` (default `25`), `action_completed: true`, `total_files`, `total_bytes`, `by_category`, and `inventory_truncated` to prevent 134KB+ stop-response overflows.
+  - **L1 HTTP Correlation Confidence**: `get_http_flows` exposes `request_kind`, `correlation_confidence` (`kernel_exact` / `inferred` / `none`), and `correlation_missing_reason`.
 
 ### `v0.6.0` (2026-12-03, Chromium Async `jscall` & Promise Causality Kernel Upgrade + `trace-mcp-ts` GB-Scale Streaming & 32 → 34 Tools)
 - **Release Archive**: `TraceChromium-v0.6.0-149.0.7796.0-arm64-mac.zip`

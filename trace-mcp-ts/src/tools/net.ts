@@ -125,14 +125,18 @@ tool(
 
   if (source === "urlloader") {
     const ctxReg = loadContextRegistry(s.trace_root);
-    let out = hp.HttpFlows.load(s.trace_root)
+    let out: Rec[] = hp.HttpFlows.load(s.trace_root)
       .filter(filters as hp.HttpFlowsFilter, mode)
-      .map((row) => {
+      .map((row): Rec => {
+        const hasOriginCall = typeof row["origin_call_id"] === "number" && (row["origin_call_id"] as number) > 0;
+        const reqKind = String(row["request_kind"] || "");
         if ((row["origin_pid"] as number) > 0) {
           const resolved = ctxReg.resolveHttpFlowRealm(row);
+          const conf = hasOriginCall ? "kernel_exact" : "inferred";
           if (mode === "full") {
             return {
               ...row,
+              correlation_confidence: conf,
               realm_kind: resolved.realm_kind,
               execution_context_url: resolved.execution_context_url,
               frame_url: resolved.frame_url,
@@ -150,13 +154,20 @@ tool(
           }
           return {
             ...row,
+            correlation_confidence: conf,
             realm_kind: resolved.realm_kind,
             ...(resolved.execution_context_id ? { execution_context_id: resolved.execution_context_id } : {}),
             ...(resolved.creator_realm_kind ? { creator_realm_kind: resolved.creator_realm_kind } : {}),
             ...(resolved.realm_resolution.startsWith("ambiguous") ? { realm_resolution: resolved.realm_resolution } : {}),
           };
         }
-        return row;
+        return {
+          ...row,
+          correlation_confidence: "none",
+          correlation_missing_reason: reqKind === "navigation"
+            ? "navigation_request"
+            : (reqKind === "browser_or_background" ? "browser_or_background_request" : "no_renderer_origin_call_id"),
+        };
       });
     if (urlRegex) {
       out = out.filter((row) => urlRegex!.test(String(row["url"] || "")));
@@ -234,24 +245,33 @@ tool(
 
 tool(
   "get_request_detail",
-  "Full request detail (headers/timing/post body/response body). Body mode " +
-  "selects ONE non-duplicated representation: body='text' (default, auto-decompressed), " +
-  "'base64', 'none', or 'save' (writes body to save_to or <trace_root>/_saved_bodies/ " +
-  "and returns path+sha+size without inlining). Supports fields and max_bytes_per_field.",
+  "Full request detail (headers/timing/post body/response body) with separate " +
+  "response (`body`) and request (`request_body`) controls ('text'|'base64'|'none'|'save'). " +
+  "Always emits explicit truncation & UTF-8 byte counts (`post_text_truncated`, " +
+  "`post_returned_bytes`, `post_total_bytes`, `post_sha256`); use `request_body='save'` " +
+  "or `body='save'` to export full bodies to disk without inline truncation. Supports fields and max_bytes_per_field.",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       backend: { type: "string", enum: ["urlloader", "cdp"] },
       request_key: { type: "string" },
-      include_body: { type: "boolean", default: true, description: "legacy toggle (overridden by body param if set)" },
+      include_body: { type: "boolean", default: true, description: "legacy toggle for response body (overridden by body param if set)" },
       body: {
         type: "string",
         enum: ["text", "base64", "none", "save"],
         description: "response body mode: single non-duplicated representation or 'save' to disk",
       },
       save_to: { type: "string", description: "output file path when body='save' (optional)" },
-      body_max_bytes: { type: "integer", default: 16384 },
+      body_max_bytes: { type: "integer", default: 16384, description: "max UTF-8 bytes for inline response body (and default for request_body_max_bytes)" },
+      request_body: {
+        type: "string",
+        enum: ["text", "base64", "none", "save"],
+        default: "text",
+        description: "request POST body mode independent of response body: 'text' (default, UTF-8 byte-safe), 'base64', 'none', or 'save' full un-truncated bytes to disk",
+      },
+      request_body_max_bytes: { type: "integer", description: "max UTF-8 bytes for inline request POST body (defaults to body_max_bytes, max 65536)" },
+      save_request_to: { type: "string", description: "output file path when request_body='save' (optional)" },
       fields: { type: "array", items: { type: "string" }, description: "project only these fields (dot paths supported)" },
       max_bytes_per_field: { type: "integer", description: "clamp individual field values to N UTF-8 bytes" },
     },
@@ -263,6 +283,10 @@ tool(
   const includeBody = args["include_body"] !== undefined ? !!args["include_body"] : true;
   const bodyMode = args["body"] as hp.BodyMode | undefined;
   const saveTo = args["save_to"] as string | undefined;
+  const reqBodyMode = args["request_body"] as hp.BodyMode | undefined;
+  const reqBodyMaxBytes = args["request_body_max_bytes"] !== undefined
+    ? Number(args["request_body_max_bytes"]) : undefined;
+  const saveRequestTo = args["save_request_to"] as string | undefined;
   const fields = args["fields"] as string[] | undefined;
   const maxBytesPerField = args["max_bytes_per_field"] as number | undefined;
   if (source === "urlloader") {
@@ -273,17 +297,25 @@ tool(
       throw new ToolError(
         `unknown request_key '${args["request_key"]}' (seen: ${JSON.stringify(seen)})`);
     }
+    const maxInline = Math.min(args["body_max_bytes"] !== undefined ? args["body_max_bytes"] : 16384, 65536);
     const detail = hp.packetDetail(
       s.trace_root,
       rec,
       includeBody,
-      Math.min(args["body_max_bytes"] !== undefined ? args["body_max_bytes"] : 16384, 65536),
+      maxInline,
       bodyMode,
       saveTo,
+      {
+        requestBodyMode: reqBodyMode,
+        requestBodyMaxBytes: reqBodyMaxBytes,
+        saveRequestTo,
+      },
     );
+    const hasOriginCall = typeof detail["origin_call_id"] === "number" && (detail["origin_call_id"] as number) > 0;
     if ((detail["origin_pid"] as number) > 0) {
       const ctxReg = loadContextRegistry(s.trace_root);
       const resolved = ctxReg.resolveHttpFlowRealm(detail);
+      detail["correlation_confidence"] = hasOriginCall ? "kernel_exact" : "inferred";
       detail["realm_kind"] = resolved.realm_kind;
       detail["execution_context_url"] = resolved.execution_context_url;
       detail["execution_realm_id"] = resolved.execution_realm_id;
@@ -294,6 +326,12 @@ tool(
         detail["creator_context_url"] = resolved.creator_context_url;
         detail["creator_realm_id"] = resolved.creator_realm_id;
       }
+    } else {
+      detail["correlation_confidence"] = "none";
+      const rk = String(detail["request_kind"] || "");
+      detail["correlation_missing_reason"] = rk === "navigation"
+        ? "navigation_request"
+        : (rk === "browser_or_background" ? "browser_or_background_request" : "no_renderer_origin_call_id");
     }
     const respCt = String(((detail["response"] as Rec)?.["content_type"] || (detail["response"] as Rec)?.["mime_type"] || ""));
     if (detail["response_body"] && detectEncryptedBody(detail["response_body"], respCt)) {

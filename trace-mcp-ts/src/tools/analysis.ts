@@ -1999,6 +1999,9 @@ tool(
     state: Record<string, unknown>;
   }
   const pending = new Map<string, PendingCtx>();
+  // F4: Track true owner Canvas element ID (HTMLCanvasElement / OffscreenCanvas) separately from context object ID
+  const ctxToCanvas = new Map<string, { canvasId: string; canvasClass: string }>();
+  const audioNodeToCtx = new Map<string, { ownerId: string; ownerClass: string }>();
   const sequences: Rec[] = [];
 
   streamLines(runPath, (line) => {
@@ -2008,17 +2011,35 @@ tool(
     let rec: Rec;
     try { rec = JSON.parse(line) as Rec; } catch { return; }
     const iface = String(rec["interface"] || "");
+    const member = String(rec["member"] || "");
+    const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+    if (wantPid !== null && pid !== wantPid) return;
+    const thisObj = rec["thisObj"] as Rec | undefined;
+    const valObj = rec["valueObj"] as Rec | undefined;
+    const objId = thisObj && typeof thisObj["id"] === "string" ? thisObj["id"] : "";
+    const valObjId = valObj && typeof valObj["id"] === "string" ? valObj["id"] : "";
+
+    // Always capture owner <-> context mappings BEFORE filtering by wantKind (e.g. HTMLCanvasElement.getContext('webgl2'))
+    if (objId && valObjId) {
+      if ((iface === "HTMLCanvasElement" || iface === "OffscreenCanvas") && member === "getContext") {
+        ctxToCanvas.set(`${pid}:${valObjId}`, { canvasId: objId, canvasClass: iface });
+      } else if ((CANVAS_2D.has(iface) || WEBGL_IFACES.has(iface)) && member === "get canvas") {
+        ctxToCanvas.set(`${pid}:${objId}`, {
+          canvasId: valObjId,
+          canvasClass: String(valObj?.["class"] || "HTMLCanvasElement"),
+        });
+      } else if ((iface === "OfflineAudioContext" || iface === "AudioContext" || iface === "BaseAudioContext") &&
+          member.startsWith("create")) {
+        audioNodeToCtx.set(`${pid}:${valObjId}`, { ownerId: objId, ownerClass: iface });
+      }
+    }
+
     let domain: "canvas2d" | "webgl" | "webaudio" | null = null;
     if (CANVAS_2D.has(iface) || iface === "HTMLCanvasElement" || iface === "OffscreenCanvas") domain = "canvas2d";
     else if (WEBGL_IFACES.has(iface)) domain = "webgl";
     else if (AUDIO_IFACES.has(iface)) domain = "webaudio";
     if (!domain) return;
     if (wantKind !== "all" && domain !== wantKind) return;
-
-    const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
-    if (wantPid !== null && pid !== wantPid) return;
-    const thisObj = rec["thisObj"] as Rec | undefined;
-    const objId = thisObj && typeof thisObj["id"] === "string" ? thisObj["id"] : "";
     if (!objId) return;
 
     const ckey = `${pid}:${domain}:${objId}`;
@@ -2027,7 +2048,6 @@ tool(
       pc = { seqIdx: 0, domain, ops: [], state: {} };
       pending.set(ckey, pc);
     }
-    const member = String(rec["member"] || "");
     const isRead =
       (domain === "canvas2d" && CANVAS_READ_OPS.has(member)) ||
       (domain === "webgl" && WEBGL_READ_OPS.has(member)) ||
@@ -2039,11 +2059,35 @@ tool(
         ? `${pid}:${objId}:${pc.seqIdx}`
         : `${pid}:${domain}:${objId}:${pc.seqIdx}`;
       const info = ctxReg.inferForRecord(rec);
+
+      // F4: Never conflate context_object_id with canvas_object_id!
+      let ownerMeta: Rec = {};
+      if (domain === "canvas2d" || domain === "webgl") {
+        if (iface === "HTMLCanvasElement" || iface === "OffscreenCanvas") {
+          ownerMeta = { canvas_object_id: objId, canvas_class: iface };
+        } else {
+          const owner = ctxToCanvas.get(`${pid}:${objId}`);
+          if (owner) {
+            ownerMeta = { canvas_object_id: owner.canvasId, canvas_class: owner.canvasClass };
+          } else {
+            ownerMeta = {
+              canvas_object_id: null,
+              owner_resolution_reason: "no_getContext_or_canvas_getter_observed",
+            };
+          }
+        }
+      } else if (domain === "webaudio") {
+        const aOwner = audioNodeToCtx.get(`${pid}:${objId}`);
+        ownerMeta = aOwner
+          ? { owner_object_id: aOwner.ownerId, owner_class: aOwner.ownerClass }
+          : { owner_object_id: null, owner_resolution_reason: "root_audio_object_or_owner_not_observed" };
+      }
+
       const entry: Rec = {
         draw_sequence_id: drawSeqId,
         kind: domain,
         pid,
-        canvas_object_id: objId,
+        ...ownerMeta,
         context_object_id: objId,
         interface: iface,
         realm_kind: info.realm_kind,
@@ -2577,6 +2621,196 @@ tool(
   }, { traceRoot: s.trace_root, toolName: "search_all" });
 });
 
+// ============================================================================
+// L2: get_object_detail — Offline object/interface provenance, lineage, reflect evidence & declared members
+// ============================================================================
+tool(
+  "get_object_detail",
+  "Offline inspection of a host object (by object_id) or WebIDL interface (by interface name) " +
+  "using recorded run.jsonl, jscall/*.jsonl reflect records (getPrototypeOf / getOwnPropertyDescriptor / " +
+  "getOwnPropertyNames / ownKeys / instanceof / toString), and instrumented_interfaces.json. " +
+  "Works on closed sessions without restarting the browser, explicitly reporting 'not_collected' " +
+  "for prototype/descriptor/arity details not observed in the trace rather than guessing.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      object_id: { type: "string", description: "16-hex object id from thisObj.id / valueObj.id (optional if interface is set)" },
+      interface: { type: "string", description: "WebIDL interface name (e.g. 'WebGL2RenderingContext', 'OffscreenCanvas')" },
+      pid: { type: "integer" },
+      max_events: { type: "integer", default: 50, maximum: 200 },
+    },
+  },
+)(function getObjectDetail(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const wantObjId = args["object_id"] ? String(args["object_id"]).trim() : null;
+  const wantIface = args["interface"] ? String(args["interface"]).trim() : null;
+  const wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  const maxEvents = Math.min(Math.max(Number(args["max_events"] || 50), 1), 200);
+  if (!wantObjId && !wantIface) {
+    throw new ToolError("get_object_detail requires at least one of object_id or interface");
+  }
+
+  let detectedClass: string | null = wantIface;
+  let createdBy: Rec | null = null;
+  let owner: Rec | null = null;
+  const memberCounts = new Map<string, number>();
+  const sampleInteractions: Rec[] = [];
+
+  // 1. Scan run.jsonl for creation, owner, and member interactions
+  const runPath = path.join(s.trace_root, "run.jsonl");
+  if (fs.existsSync(runPath)) {
+    streamLines(runPath, (line) => {
+      if (wantObjId && !line.includes(wantObjId)) return;
+      if (!wantObjId && wantIface && !line.includes(wantIface)) return;
+      let rec: Rec;
+      try { rec = JSON.parse(line) as Rec; } catch { return; }
+      const pid = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+      if (wantPid !== null && pid !== wantPid) return;
+
+      const thisObj = rec["thisObj"] as Rec | undefined;
+      const valObj = rec["valueObj"] as Rec | undefined;
+      const thisId = thisObj && typeof thisObj["id"] === "string" ? thisObj["id"] : "";
+      const valId = valObj && typeof valObj["id"] === "string" ? valObj["id"] : "";
+      const iface = String(rec["interface"] || "");
+      const member = String(rec["member"] || "");
+      const rtype = String(rec["type"] || "");
+
+      if (wantObjId) {
+        if (valId === wantObjId && !createdBy) {
+          detectedClass = detectedClass || String(valObj?.["class"] || rec["value_type"] || "") || null;
+          createdBy = {
+            seq: rec["seq"],
+            pid,
+            type: rtype,
+            interface: iface,
+            member,
+            origin_call_id: rec["origin_call_id"] ?? 0,
+            ...(thisId && thisId !== wantObjId ? { owner_object_id: thisId, owner_class: thisObj?.["class"] } : {}),
+            ...(rec["args"] !== undefined ? { args: rec["args"] } : {}),
+          };
+          if (thisId && thisId !== wantObjId) {
+            owner = { object_id: thisId, class: thisObj?.["class"] || iface, via: `${iface}.${member}` };
+          }
+        }
+        if (thisId === wantObjId) {
+          detectedClass = detectedClass || String(thisObj?.["class"] || iface || "") || null;
+          if ((iface === "CanvasRenderingContext2D" || iface === "OffscreenCanvasRenderingContext2D" ||
+              iface === "WebGLRenderingContext" || iface === "WebGL2RenderingContext") &&
+              member === "get canvas" && valId && !owner) {
+            owner = { object_id: valId, class: valObj?.["class"] || "HTMLCanvasElement", via: "get canvas" };
+          }
+          const mk = `${rtype}:${member}`;
+          memberCounts.set(mk, (memberCounts.get(mk) || 0) + 1);
+          if (sampleInteractions.length < maxEvents) {
+            sampleInteractions.push({
+              seq: rec["seq"],
+              pid,
+              type: rtype,
+              interface: iface,
+              member,
+              ...(rec["args"] !== undefined ? { args: rec["args"] } : {}),
+              ...(rec["value_type"] !== undefined ? { value_type: rec["value_type"] } : {}),
+              ...(rec["value"] !== undefined ? { value: truncateText(typeof rec["value"] === "string" ? rec["value"] : JSON.stringify(rec["value"]), 120) } : {}),
+            });
+          }
+        }
+      } else if (wantIface && iface === wantIface) {
+        const mk = `${rtype}:${member}`;
+        memberCounts.set(mk, (memberCounts.get(mk) || 0) + 1);
+        if (sampleInteractions.length < maxEvents) {
+          sampleInteractions.push({
+            seq: rec["seq"],
+            pid,
+            type: rtype,
+            member,
+            ...(thisId ? { object_id: thisId } : {}),
+            ...(rec["value_type"] !== undefined ? { value_type: rec["value_type"] } : {}),
+          });
+        }
+      }
+    });
+  }
+
+  // 2. Scan jscall/*.jsonl for type:"reflect" observations (getPrototypeOf / getOwnPropertyDescriptor / ownKeys / instanceof / toString)
+  const reflectEvidence: Rec[] = [];
+  const targetIfaceForReflect = wantIface || detectedClass;
+  for (const jf of collectLogFiles(s.trace_root, "jscall")) {
+    if (wantPid !== null) {
+      const fpid = pidFromFilename(jf, "jscall");
+      if (fpid !== null && fpid !== wantPid) continue;
+    }
+    streamLines(jf, (line) => {
+      if (!line.includes('"reflect"')) return;
+      if (wantObjId && !line.includes(wantObjId)) {
+        if (!targetIfaceForReflect || !line.includes(targetIfaceForReflect)) return;
+      } else if (!wantObjId && targetIfaceForReflect && !line.includes(targetIfaceForReflect)) {
+        return;
+      }
+      let rec: Rec;
+      try { rec = JSON.parse(line) as Rec; } catch { return; }
+      if (rec["type"] !== "reflect") return;
+      if (wantObjId && rec["target_id"] !== wantObjId && rec["other_id"] !== wantObjId) {
+        if (!targetIfaceForReflect || rec["interface"] !== targetIfaceForReflect) return;
+      }
+      if (reflectEvidence.length < maxEvents) {
+        reflectEvidence.push({
+          seq: rec["seq"],
+          pid: rec["pid"],
+          op: rec["op"],
+          interface: rec["interface"],
+          member: rec["member"],
+          target_id: rec["target_id"],
+          other_id: rec["other_id"],
+          return_value: rec["return_value"],
+        });
+      }
+    });
+  }
+
+  // 3. Check instrumented_interfaces.json for declared WebIDL members
+  let declaredMembers: string[] | null = null;
+  const selftestPath = path.join(s.trace_root, "instrumented_interfaces.json");
+  if (targetIfaceForReflect && fs.existsSync(selftestPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(selftestPath, "utf8")) as Rec;
+      const ifaces = (parsed["interfaces"] || parsed) as Rec;
+      const entry = ifaces[targetIfaceForReflect];
+      if (Array.isArray(entry)) {
+        declaredMembers = entry.map(String);
+      } else if (entry && typeof entry === "object" && Array.isArray((entry as Rec)["members"])) {
+        declaredMembers = ((entry as Rec)["members"] as unknown[]).map(String);
+      }
+    } catch { /* ignore */ }
+  }
+
+  const hasProtoReflect = reflectEvidence.some((r) => r["op"] === "getPrototypeOf" || r["op"] === "instanceof");
+  const hasDescReflect = reflectEvidence.some((r) =>
+    r["op"] === "getOwnPropertyDescriptor" || r["op"] === "getOwnPropertyDescriptors");
+  const hasToStringReflect = reflectEvidence.some((r) => r["op"] === "toString");
+
+  return makeResult({
+    session_id: s.session_id,
+    query: { object_id: wantObjId, interface: wantIface, pid: wantPid },
+    class_name: detectedClass,
+    created_by: createdBy,
+    owner: owner ?? { status: "not_collected" },
+    coverage: {
+      prototype_chain: hasProtoReflect ? "observed_via_reflect" : "not_collected",
+      property_descriptors: hasDescReflect ? "observed_via_reflect" : "not_collected",
+      native_toString: hasToStringReflect ? "observed_via_reflect" : "not_collected",
+      function_arity_length: "not_collected",
+      declared_webidl_members: declaredMembers ? "available" : "not_collected",
+    },
+    ...(declaredMembers ? { declared_members: declaredMembers } : {}),
+    observed_members: [...memberCounts.entries()]
+      .sort((a, b) => b[1] - a[1])
+      .map(([member, count]) => ({ member, count })),
+    reflect_evidence: reflectEvidence,
+    sample_interactions: sampleInteractions,
+  }, { traceRoot: s.trace_root, toolName: "get_object_detail" });
+});
+
 export const getApiFootprint = TOOLS.get("get_api_footprint")!.handler;
 export const listScripts = TOOLS.get("list_scripts")!.handler;
 export const getRoots = TOOLS.get("get_roots")!.handler;
@@ -2590,3 +2824,4 @@ export const getCanvasSequences = TOOLS.get("get_canvas_sequences")!.handler;
 export const getDecisionProbe = TOOLS.get("get_decision_probe")!.handler;
 export const getCallsByFunc = TOOLS.get("get_calls_by_func")!.handler;
 export const searchAll = TOOLS.get("search_all")!.handler;
+export const getObjectDetail = TOOLS.get("get_object_detail")!.handler;
