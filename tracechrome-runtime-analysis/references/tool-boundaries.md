@@ -6,10 +6,10 @@
 
 ## 1. TraceChrome MCP（浏览器侧唯一真值与抓包取证层）
 
-TraceChrome MCP（`v0.5.0`）提供 **32 个工具**，直接驱动内核插桩版 Chromium `149.0.7796.0`（`Chromium.app`）并读取结构化落盘日志，承担以下全部浏览器侧职责：
-- **请求链与报文基线**：`get_http_flows`（分离执行 Realm 与创建者 Realm）/ `get_request_detail`（内核 `URLLoader` 无侵入抓包，支持 16MB 压缩体自动解压与 `body="save"` 落盘，精确关联 `origin_pid` 与 `origin_call_id`）+ `get_websocket_handshakes` / `get_websocket_frames`。无需额外依赖第三方代理抓包软件。
-- **JS 调用链、分支回溯与源码定位**：`get_summary`（含 `realms` 与 `worker_instances`）/ `list_scripts`（`1→N` 溯源）/ `get_call_tree` / `get_call_detail`（支持 `direction="ancestors"|"both"` 分支前回溯与 root `scheduled_by`）/ `get_roots` / `get_root_causes` / `get_exceptions` / `get_func_dict` / `get_script_source`（支持 `byte_range` 与 `around_col`）/ `snapshot_scripts` / `diff_sessions`。
-- **DOM/BOM 真值、二进制样本与状态机专查**：`get_api_footprint`（支持 `include_workers_of` 合并 Worker 读取与 `cursor` 分页）/ `get_messages`（严格通道+`failed_attempts`+`sender_call_id`/`receiver_task_id`）/ `get_records`（60+ 宿主值对象、`value_type`/`arg_types`/`argObjs`/`argBuffers`、`object_lineage`、`context_state`、`draw_sequence_id`、`rejected_reason`/`exception_detail`）/ `get_blob`（解码 `blobs/*.bin`）/ `get_canvas_sequences`（Canvas 2D / WebGL / WebAudio 读回序列）/ `get_decision_probe`（决策前宿主+Worker 读取窗口）/ `get_wasm`。
+TraceChrome MCP（`v0.7.0`）提供 **35 个工具**，直接驱动内核插桩版 Chromium `149.0.7796.0`（`Chromium.app`，跨进程 `flock` 原子写盘零行交错）并读取结构化落盘日志，承担以下全部浏览器侧职责：
+- **请求链与报文基线**：`get_http_flows`（透传内核 `request_kind` 与 `correlation_confidence`，分离执行 Realm 与创建者 Realm）/ `get_request_detail`（内核 `URLLoader` 无侵入抓包，支持 16MB 压缩体自动解压、响应 `body` 与独立 POST `request_body: "text"|"base64"|"none"|"save"` 显式截断元信息，精确关联 `origin_pid` 与 `origin_call_id`）+ `get_websocket_handshakes` / `get_websocket_frames`。无需额外依赖第三方代理抓包软件。
+- **JS 调用链、分支回溯与源码定位**：`get_summary`（流式 v2 缓存 + `entropy` `source_histogram` + `realms` + `worker_instances`）/ `list_scripts`（`1→N` 溯源）/ `get_call_tree` / `get_call_detail`（支持 `direction="ancestors"|"both"`、`ancestors` 简写与 `include_exceptions`）/ `get_calls_by_func` / `search_all`（跨 7 类日志流式正则检索）/ `get_roots` / `get_root_causes` / `get_exceptions` / `get_func_dict` / `get_script_source`（支持 `byte_range` 与 `around_col`）/ `snapshot_scripts` / `diff_sessions`。
+- **DOM/BOM 真值、离线对象详情与状态机专查**：`get_api_footprint`（支持 `include_workers_of` 合并 Worker 读取与 `cursor` 分页）/ `get_object_detail`（离线查宿主对象 `created_by`、`owner`、`reflect_evidence`、`declared_members` 与显式 `coverage`）/ `get_messages`（严格通道+`failed_attempts`+`sender_call_id`/`receiver_task_id`）/ `get_records`（60+ 宿主值对象、稀疏过滤游标推进、`value_type`/`arg_types`/`argObjs`/`argBuffers`、`object_lineage`、`context_state`、`draw_sequence_id`、`rejected_reason`/`exception_detail`）/ `get_blob`（解码 `blobs/*.bin`）/ `get_canvas_sequences`（Canvas 2D / WebGL / WebAudio 读回序列，分离 `canvas_object_id` 与 `context_object_id`）/ `get_decision_probe`（决策前宿主+Worker 读取窗口）/ `get_wasm`。
 - **受控降级分支采证**：`browser_navigate(preload_script=...)` 通过 CDP `Page.addScriptToEvaluateOnNewDocument` 在页面脚本运行前注入受控前序脚本（用于主动触发降级/交互分支采集决策路径，**严禁将 `preload_script` 或浏览器自动化用于最终交付**）。
 
 **边界约束**：
@@ -19,7 +19,9 @@ TraceChrome MCP（`v0.5.0`）提供 **32 个工具**，直接驱动内核插桩�
 
 ---
 
-## 2. `assets/rtproxy.js`（本地 Node 补环境轻量缺口观察层）
+## 2. 本地宿主执行与观测层（Node `assets/rtproxy.js` 默认 / Python `iv8` 可选）
+
+### 2A. 默认引擎：`assets/rtproxy.js`（本地 Node 补环境轻量缺口观察层）
 
 `assets/rtproxy.js` 是随本 skill 打包的只读 Node 代理底座，进入项目时必须复制到任务目录 `assets/rtproxy.js` 并以相对路径引用（`require("./assets/rtproxy.js")`）。
 
@@ -34,6 +36,15 @@ TraceChrome MCP（`v0.5.0`）提供 **32 个工具**，直接驱动内核插桩�
 - **只代理明确宿主对象**（`window`/`document`/`location`/`navigator`/`screen`/`history`/`storage`/`performance` 及目标链路继续读取的直接返回对象），禁止把 Proxy 包成全局 VM 外壳，禁止污染 Node 内置定时器/Promise/require 或目标 JS 内部对象。
 - **代理形态不可变**：不得为“降噪”擅自修改项目内 `assets/rtproxy.js` 的 trap 逻辑、跳过/抽样写 `proxylog.jsonl` 或改成空壳；如需降噪分析，在 `proxylog.jsonl` 落盘后用独立脚本筛选聚合视图。
 
+### 2B. 可选引擎：Python `iv8`（C++ 原生 V8 + BOM/DOM/CSSOM 运行时，详见 `references/iv8-runtime-guide.md`）
+
+当目标脚本高度依赖 WebIDL 原型链/receiver 校验、重度 DOM/CSSOM/Event 交互或流式 HTML 生命周期，或用户明确要求时，可选用 `iv8`（[HanZzzzz000/iv8](https://github.com/HanZzzzz000/iv8)）替代 Node `vm` 作为本地宿主执行层：
+- 通过 `iv8.JSContext(environment=..., debug=...)` 承载目标 JS，配合 `page.load` / `add_resource` / `__iv8__.eventLoop` / `__iv8__.wrapNative` 运行与观测；
+- **边界约束**：
+  - `iv8` 的 `debug` 监控日志与 `proxylog.jsonl` 一样仅用于发现本地缺口，不是浏览器真值来源；填入 `environment` 的字段仍须回到 TraceChrome 证据核实；
+  - `iv8` 社区版不含真实网络协议栈、CSS 布局盒模型与真多上下文 Worker 并行，且 C++ 层闭源不可改；`add_resource` / `page.load.resources` 仅限静态资源或当轮实时前置响应，严禁注入历史抓包响应冒充真实验证；
+  - 仅限个人学习、研究与非商业用途（商业场景需官方 Pro 授权或使用默认 Node 路线）。
+
 ---
 
 ## 3. 辅助专用资产（按需启用）
@@ -45,12 +56,12 @@ TraceChrome MCP（`v0.5.0`）提供 **32 个工具**，直接驱动内核插桩�
 
 ---
 
-## 4. `code.js`（或 `runtime/*.code.js`）与 `test.py`（最终交付层）
+## 4. `code.js` / `code_iv8.py`（或 `runtime/*`）与 `test.py`（最终交付层）
 
-- **`code.js` / `runtime/*.code.js`**：
-  - 负责固定大区宿主环境补全、`// 目标js` 原始逻辑及稳定导出入口 `get_参数名(input)`；
+- **`code.js` / `code_iv8.py`（或 `runtime/*`）**：
+  - Node 路线负责固定大区宿主环境补全、`// 目标js` 原始逻辑及稳定导出入口 `get_参数名(input)`；`iv8` 路线负责 `iv8.JSContext` 初始化、基于证据的 `environment` 对齐、脚本加载执行及稳定 Python 导出函数 `get_参数名(input)`；
   - 禁止在 VMP / 解释器 / opcode handler 内部插装、下探针或改写算法逻辑；
   - 禁止运行时读取 `trace_root` 日志或抓包文件。
 - **`test.py`**：
-  - 负责通过 Node 子进程/桥接调用 `code.js` 实时取值，组装完整请求面（Header/Cookie/Query/Body/前置请求/重定向/代理），发起真实请求并按最终业务口径验收；
+  - 负责调用 `code.js`（Node 子进程）或 `code_iv8.py`（直接 Python import）实时取值，组装完整请求面（Header/Cookie/Query/Body/前置请求/重定向/代理），发起真实请求并按最终业务口径验收；
   - 请求失败时，优先做 **`test.py` 实际请求 vs TraceChrome `http_packet` 的请求面 diff**，排除 Header/Cookie/前置态偏差后再决定是否继续补环境。

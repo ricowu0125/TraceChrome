@@ -1,4 +1,4 @@
 interface:
   display_name: "TraceChrome Runtime Analysis"
-  short_description: "面向 Web 安全研究的 TraceChrome MCP 内核追踪与 Node 宿主兼容复现"
-  default_prompt: "使用 TraceChrome MCP 采集并分析真实浏览器内核执行跟踪日志（调用树、URLLoader 报文、DOM/Storage/Entropy/Wasm），并在本地 Node 沙箱中配合 assets/rtproxy.js 完成宿主 API 兼容性分析与可独立验证的 code.js 和 test.py。"
+  short_description: "面向 Web 安全研究的 TraceChrome MCP 内核追踪与本地宿主兼容复现（支持 Node / 可选 Python iv8）"
+  default_prompt: "使用 TraceChrome MCP 采集并分析真实浏览器内核执行跟踪日志（调用树、URLLoader 报文、DOM/Storage/Entropy/Wasm），并在本地 Node（assets/rtproxy.js + code.js）或可选 Python iv8（code_iv8.py）宿主运行时中完成兼容性分析与可独立验证的 test.py。"

@@ -17,7 +17,7 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 | 路径 | 作用 |
 |---|---|
 | `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.7.0`，提供 **35 个工具**：多 Agent 并发隔离与默认有头模式、流式 GB 级日志摘要/稀疏游标索引查询、启动/固定预算停止浏览器、CDP 导航与 `preload_script`、`eval_js`、调用树/根调度/祖先回溯与按 `func_id` 查调用、离线宿主对象详情 `get_object_detail`、跨 7 类日志流式正则检索 `search_all`、按 Realm+Worker 聚合宿主 API 调用面与分页、脚本 `1→N` 溯源与字节切片、二进制 Blob 列举/验签/解码、`Canvas/WebGL/WebAudio` 序列分组、决策前后宿主探针、异常去重、跨会话 diff、postMessage 关联、带 `request_kind`/独立 POST 正文模式的网络/Wasm 跟踪读取） |
-| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 35 工具取证闭环、修复版 `assets/rtproxy.js` Node 宿主观测代理、离线流式 `scripts/trace_query.py`、21 份标准 DOM/BOM 语义卡与证据门禁） |
+| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 35 工具取证闭环、双本地运行时引擎：默认 Node `assets/rtproxy.js` 与可选 Python `iv8` C++ V8 运行时指南、离线流式 `scripts/trace_query.py`、21 份标准 DOM/BOM 语义卡与证据门禁） |
 | `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 35 个工具完整使用手册 |
 
 ---
@@ -99,7 +99,7 @@ grok mcp add --transport http --scope user trace http://127.0.0.1:60148/mcp
 
 本仓库内置了面向 Web 安全研究、与 TraceChrome MCP 深度整合的浏览器运行时分析 Skill（位于 `tracechrome-runtime-analysis/`），包含：
 - **TraceChrome MCP 21 工具取证工作流**：`browser_start(profile="full")` -> `get_http_flows` / `get_request_detail` -> `get_call_tree` / `get_call_detail` -> `get_records(..., mode="raw")`，把内核追踪真值直接接入宿主兼容分析闭环；
-- **Node 本地宿主观测闭环**：内置修复版 `assets/rtproxy.js`（支持 `proxylog.jsonl` 结构化落盘、Symbol 安全序列化、WeakMap 版 `fun_to_native` 防 `Object.getOwnPropertySymbols` 泄露）与 `assets/native_to_string.js` / `assets/node-v8-undetectable-addon/` / `scripts/trace_query.py`；
+- **本地双引擎宿主观测闭环**：默认支持 Node 修复版 `assets/rtproxy.js`（支持 `proxylog.jsonl` 结构化落盘、Symbol 安全序列化、WeakMap 版 `fun_to_native` 防 `Object.getOwnPropertySymbols` 泄露）与 `assets/native_to_string.js` / `assets/node-v8-undetectable-addon/`；同时支持可选 **Python `iv8`** C++ V8 + BOM/DOM/CSSOM 运行时接入指南（`references/iv8-runtime-guide.md`，含 Node vs `iv8` 选型矩阵与能力边界约束），并配套 `scripts/trace_query.py`；
 - **标准规范卡与质量门禁**：21 份标准 Web API / DOM / BOM 语义卡（`references/env-objects/`）、1 份去历史值偏置的 6 类客户端运行时架构速查表（`references/runtime-architecture-patterns.md`，专为强基础模型 + 高精度 Trace 设计，避免单站旧经验误导），以及严格证据链、禁止 VMP 内部插装等工程规范。
 
 根据你使用的 Agent 客户端，将 `tracechrome-runtime-analysis/` 复制或软链接到对应 Skills 目录即可自动发现：
@@ -505,7 +505,7 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.7.0`**, based on Ch
 | Path | Description |
 |---|---|
 | `trace-mcp-ts/` | Core MCP server (`v0.7.0`) with dual Streamable HTTP & stdio transports (**35 tools** covering multi-agent isolation, headed default, GB-scale streaming summary/sparse-cursor indexing, fixed-budget `browser_stop`, minimal CDP navigation + `preload_script`, `eval_js`, causal call trees, root scheduling, ancestor & `func_id` queries, offline `get_object_detail`, cross-log `search_all`, per-realm+worker host API footprints with cursor pagination, `1→N` script provenance & byte slicing, binary blob list/verify/decode, `Canvas/WebGL/WebAudio` sequence grouping, decision-window probes, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket with `request_kind` & independent POST body modes, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 35-tool TraceChrome MCP forensics loop, patched `assets/rtproxy.js` host observer, streaming `scripts/trace_query.py`, 21 standard DOM/BOM spec cards, and strict evidence gates) |
+| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 35-tool TraceChrome MCP forensics loop, dual local runtime backends — default Node `assets/rtproxy.js` + optional Python `iv8` C++ V8 runtime guide — streaming `scripts/trace_query.py`, 21 standard DOM/BOM spec cards, and strict evidence gates) |
 | `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 35-tool MCP manual |
 
 ---
