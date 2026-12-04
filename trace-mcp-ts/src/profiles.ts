@@ -64,6 +64,12 @@ export const KNOWN_MOZ_DOM_VARS = new Set([
   "MOZ_DOM_JSCALL_MAX_FILE_BYTES",
   "MOZ_DOM_TRACE_STACK_DEPTH",
   "MOZ_DOM_TRACE_SELFTEST",
+  "MOZ_DOM_ALGO_TRACE",
+  "MOZ_DOM_ALGO_ANCHORS",
+  "MOZ_DOM_ALGO_URL",
+  "MOZ_DOM_ALGO_LIMIT",
+  "MOZ_DOM_ALGO_VM_DISPATCH",
+  "MOZ_DOM_ALGO_KEYED",
 ]);
 
 export const PROFILES: Record<string, Record<string, string>> = {
@@ -138,6 +144,8 @@ export const PROFILES: Record<string, Record<string, string>> = {
     MOZ_DOM_WASM_DUMP: "1",
     MOZ_DOM_WASM_INSN: "1",
     MOZ_DOM_WASM_CALL: "1",
+    MOZ_DOM_WASM_MEM_BYTES: "256",
+    MOZ_DOM_ALGO_ANCHORS: "1",
     MOZ_DOM_HTTP_PACKET_TRACE: "1",
     MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES: "16777216",
     MOZ_DOM_WS_TRACE: "1",
@@ -149,6 +157,39 @@ export const PROFILES: Record<string, Record<string, string>> = {
     // 沙箱对拍证明不记 Date.now 会把 VM 带进错误分支。
     MOZ_DOM_ENTROPY_TRACE: "1",
     MOZ_DOM_TRACE_MAX_VALUE_BYTES: "16384",
+    MOZ_DOM_TRACE_UNFILTER:
+      "requestAnimationFrame,cancelAnimationFrame,clearTimeout,clearInterval," +
+      "getComputedStyle,scrollTo,scrollBy,getBoundingClientRect",
+  },
+  // v0.8.0 算法纯算档：full 全部通道 + V8 Ignition 带操作数值运算符/S-Box 查表/VM 分发标记/编解码锚点
+  // + Wasm 线性内存前后快照 + chrome.ts 自动注入 --js-flags=--no-sparkplug --no-maglev --no-turbofan 防 JIT 逃逸
+  algo: {
+    MOZ_DOM_TRACE: "1",
+    MOZ_DOM_EVENT_TRACE_FULL: "1",
+    MOZ_DOM_STORAGE_TRACE: "1",
+    MOZ_DOM_STORAGE_IDB_TRACE: "1",
+    MOZ_DOM_COOKIE_TRACE: "1",
+    MOZ_DOM_JSCALL_TRACE: "1",
+    MOZ_DOM_JSCALL_SOURCE: "1",
+    MOZ_DOM_WASM_DUMP: "1",
+    MOZ_DOM_WASM_INSN: "1",
+    MOZ_DOM_WASM_CALL: "1",
+    MOZ_DOM_WASM_MEM_BYTES: "256",
+    MOZ_DOM_HTTP_PACKET_TRACE: "1",
+    MOZ_DOM_HTTP_PACKET_BODY_MAX_BYTES: "16777216",
+    MOZ_DOM_WS_TRACE: "1",
+    MOZ_DOM_TRACE_OPERATORS: "1",
+    MOZ_DOM_TRACE_INTERNAL: "1",
+    MOZ_DOM_JSCALL_NATIVE: "1",
+    MOZ_DOM_JSCALL_CAUGHT_EXCEPTION: "1",
+    MOZ_DOM_ENTROPY_TRACE: "1",
+    MOZ_DOM_TRACE_MAX_VALUE_BYTES: "16384",
+    MOZ_DOM_ALGO_TRACE: "1",
+    MOZ_DOM_ALGO_ANCHORS: "1",
+    MOZ_DOM_ALGO_URL: "1",
+    MOZ_DOM_ALGO_LIMIT: "500000",
+    MOZ_DOM_ALGO_VM_DISPATCH: "1",
+    MOZ_DOM_ALGO_KEYED: "1",
     MOZ_DOM_TRACE_UNFILTER:
       "requestAnimationFrame,cancelAnimationFrame,clearTimeout,clearInterval," +
       "getComputedStyle,scrollTo,scrollBy,getBoundingClientRect",

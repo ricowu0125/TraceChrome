@@ -8,7 +8,7 @@
 
 TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱运行时分析的 macOS Apple Silicon 浏览器发行包（`Chromium.app`），配合纯 Node 实现的 MCP 服务包（`trace-mcp-ts`，内置 Streamable HTTP 服务与 stdio 双传输层）。
 
-编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.7.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0) 下载。
+编译好的 macOS arm64 浏览器发行包（当前最新版本：**`v0.8.0`**，基于 Chromium `149.0.7796.0`）可直接从本仓库的 [GitHub Releases (`v0.8.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.8.0) 下载。
 
 ---
 
@@ -16,9 +16,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 | 路径 | 作用 |
 |---|---|
-| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.7.0`，提供 **35 个工具**：多 Agent 并发隔离与默认有头模式、流式 GB 级日志摘要/稀疏游标索引查询、启动/固定预算停止浏览器、CDP 导航与 `preload_script`、`eval_js`、调用树/根调度/祖先回溯与按 `func_id` 查调用、离线宿主对象详情 `get_object_detail`、跨 7 类日志流式正则检索 `search_all`、按 Realm+Worker 聚合宿主 API 调用面与分页、脚本 `1→N` 溯源与字节切片、二进制 Blob 列举/验签/解码、`Canvas/WebGL/WebAudio` 序列分组、决策前后宿主探针、异常去重、跨会话 diff、postMessage 关联、带 `request_kind`/独立 POST 正文模式的网络/Wasm 跟踪读取） |
-| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 35 工具取证闭环、双本地运行时引擎：默认 Node `assets/rtproxy.js` 与可选 Python `iv8` C++ V8 运行时指南、离线流式 `scripts/trace_query.py`、21 份标准 DOM/BOM 语义卡与证据门禁） |
-| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 35 个工具完整使用手册 |
+| `trace-mcp-ts/` | MCP 核心与本地 HTTP/stdio 服务（`v0.8.0`，提供 **36 个工具**：多 Agent 并发隔离与默认有头模式、8 档 `trace_profile` 含 **`algo` 纯算档位**（自动关闭 V8 JIT 防逃逸）与 **`slice_algo_trace`** 按发包 Sink 倒推切片、Wasm 线性内存前后快照、流式 GB 级日志摘要/稀疏游标索引查询、固定预算 `browser_stop`、CDP 导航与 `preload_script`、`eval_js`、调用树/根调度/祖先回溯与按 `func_id` 查调用、离线宿主对象详情 `get_object_detail`、跨日志流式正则检索 `search_all`、按 Realm+Worker 聚合宿主 API 调用面与分页、脚本 `1→N` 溯源与字节切片、二进制 Blob 列举/验签/解码、`Canvas/WebGL/WebAudio` 序列分组、决策前后宿主探针、异常去重、跨会话 diff、postMessage 关联、带 `request_kind`/独立 POST 正文模式的网络/Wasm 跟踪读取） |
+| `tracechrome-runtime-analysis/` | 配套的 Web 安全研究与浏览器运行时分析 Agent Skill（整合 TraceChrome MCP 36 工具取证闭环与 `algo`/`slice_algo_trace` 纯算工作流、双本地运行时引擎：默认 Node `assets/rtproxy.js` 与可选 Python `iv8` C++ V8 运行时指南、离线流式 `scripts/trace_query.py`、21 份标准 DOM/BOM 语义卡与证据门禁） |
+| `README.md` | 中英双语说明文档：MCP 与配套 Skill 安装部署、全量配置参数参考与 36 个工具完整使用手册 |
 
 ---
 
@@ -26,9 +26,9 @@ TraceChrome 是面向浏览器行为追踪、Web 安全研究与高保真沙箱�
 
 在 Apple Silicon Mac（macOS 12+，Node 18+）上，只需下载 Release 中的 `Chromium.app` 并构建 `trace-mcp-ts` 即可启动服务。
 
-### 1. 下载并准备 `Chromium.app`（当前版本：`v0.7.0`）
+### 1. 下载并准备 `Chromium.app`（当前版本：`v0.8.0`）
 
-从 [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0) 下载 `TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`（包内 `Chromium.app/Contents/TraceChrome-VERSION.txt` 可查看当前构建版本信息）。
+从 [GitHub Releases (`v0.8.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.8.0) 下载 `TraceChromium-v0.8.0-149.0.7796.0-arm64-mac.zip` 并解压得到 `Chromium.app`（包内 `Chromium.app/Contents/TraceChrome-VERSION.txt` 可查看当前构建版本信息）。
 
 > **注意**：
 > - 发行版仅带链接器 ad-hoc 签名，未公证；首次运行前若被 macOS Gatekeeper 拦截，请执行：
@@ -406,6 +406,18 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 ## 五、版本更新记录（Changelog）
 
+### `v0.8.0`（2026-12-04，纯算级算法执行追踪内核升级：`algo` 档位 + 带操作数值运算符 / S-Box / 编解码锚点 / Wasm 线性内存快照 + 工具 #36 `slice_algo_trace`）
+- **发行包**：`TraceChromium-v0.8.0-149.0.7796.0-arm64-mac.zip`
+- **Chromium 内核纯算追踪能力（5 大增强）**：
+  1. **V8 Ignition 带操作数真值运算符 Trace + 防 JIT 逃逸**：`MOZ_DOM_ALGO_TRACE=1` 启用 `algo/trace_algo_process_<pid>.jsonl` 异步双缓冲写盘，实时记录 `BitwiseXor`/`BitwiseAnd`/`BitwiseOr`/`ShiftLeft`/`ShiftRight`/`ShiftRightLogical`/`BitwiseNot`/`Add`/`Sub`/`Mul`/`Div`/`Mod`（含 `*Smi`、64 位 `BigInt` 及 `Math.imul`）的精确 `lhs` / `rhs` / `res` 与十六进制表示；MCP 在 `algo` / `jscall-opcode` 档自动注入 `--js-flags=--no-sparkplug --no-maglev --no-turbofan`，杜绝热点循环 JIT 逃逸。
+  2. **编解码与内存边界锚点**：在 V8 C++ builtin 捕获 `JSON.stringify`/`JSON.parse`/`encodeURIComponent`/`decodeURIComponent`（`full` 档默认开启 `MOZ_DOM_ALGO_ANCHORS=1`），并在 `algo` 档捕获 `String.charCodeAt`/`codePointAt`/`fromCharCode`/`TypedArray.*`/`DataView.*`，与 `run.jsonl` 中已有的 `btoa`/`atob`/`TextEncoder`/`TextDecoder`/`SubtleCrypto`/`getRandomValues` 统一对齐，快速锁定“明文 → 压缩 → 加密 → 编码”区间。
+  3. **发包 Sink 与全局单调 `seq` 强绑定**：`algo`、`run.jsonl`、`wasm`、`ws_bind`、`net_sink` 共享同一进程级单调 `DOMTraceNextSeq()` 序号空间，`request_conversion.cc` 在每次渲染进程发包时实时写入 `net_sink`（含精确 `seq`、`origin_call_id`、`method`、`url`）。
+  4. **JS VM 分发器标记与 S-Box 查表捕获**：记录 `SwitchOnSmiNoFeedback` 为 `vm_dispatch`（供 MCP 自动折叠 VM 调度与相邻 `sp++` 噪声），并记录 `GetKeyedProperty` / `SetKeyedProperty` 对 `TypedArray`/`Array`/`String` 的查表键与结果值（直出 `sbox[i ^ k]`）。
+  5. **Wasm 导出函数线性内存前后快照（`MOZ_DOM_WASM_MEM_BYTES`，默认 `256`）**：在 `js_to_wasm` 调用前后通过 GC 安全的 `BackingStore` 对指针型 `i32`/`i64` 入参与返回值自动抓取线性内存 `pre_hex` / `post_hex` / `changed` / `diff_bytes`。
+- **`trace-mcp-ts v0.8.0`（35 → 36 工具）**：
+  - **新增 `algo` 跟踪档位**与 **`slice_algo_trace`**（工具 #36）：支持按 `request_key`、`sink_seq_id` 或 `sink_type`+`url_contains` 倒推切片，提供 `mode="anchors"|"ops_and_io"|"wasm_io"|"all"` 与 `filter_vm_noise=true` 自动折叠 VM 分发噪声，并自动合并 `algo` / `domtrace` 编解码与发包 / `wasm` 内存快照并回填函数名；
+  - `get_summary`/`get_records`/`search_all`/`browser_stop` 全面接入 `algo` 通道；顺带修复纯二进制 POST 在 `request_body="text"` 下的 `post_body_binary` 标注及多 Realm PID 下脚本流 `realm_kind` 消歧。
+
 ### `v0.7.0`（2026-12-04，跨进程 JSONL 原子写盘与请求归因内核加固 + `trace-mcp-ts` 34 → 35 工具与 6 项取证缺陷修复）
 - **发行包**：`TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip`
 - **Chromium 内核加固**：
@@ -496,7 +508,7 @@ cp -R ./tracechrome-runtime-analysis ./.agents/skills/tracechrome-runtime-analys
 
 TraceChrome is a macOS Apple Silicon browser distribution (`Chromium.app`) engineered for kernel-level browser behavior tracing, Web security research, and high-fidelity JavaScript runtime analysis, paired with a pure-Node MCP server (`trace-mcp-ts`) supporting both Streamable HTTP and stdio transports.
 
-Prebuilt macOS arm64 browser binaries (latest version: **`v0.7.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0).
+Prebuilt macOS arm64 browser binaries (latest version: **`v0.8.0`**, based on Chromium `149.0.7796.0`) are available directly on [GitHub Releases (`v0.8.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.8.0).
 
 ---
 
@@ -504,9 +516,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.7.0`**, based on Ch
 
 | Path | Description |
 |---|---|
-| `trace-mcp-ts/` | Core MCP server (`v0.7.0`) with dual Streamable HTTP & stdio transports (**35 tools** covering multi-agent isolation, headed default, GB-scale streaming summary/sparse-cursor indexing, fixed-budget `browser_stop`, minimal CDP navigation + `preload_script`, `eval_js`, causal call trees, root scheduling, ancestor & `func_id` queries, offline `get_object_detail`, cross-log `search_all`, per-realm+worker host API footprints with cursor pagination, `1→N` script provenance & byte slicing, binary blob list/verify/decode, `Canvas/WebGL/WebAudio` sequence grouping, decision-window probes, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket with `request_kind` & independent POST body modes, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
-| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 35-tool TraceChrome MCP forensics loop, dual local runtime backends — default Node `assets/rtproxy.js` + optional Python `iv8` C++ V8 runtime guide — streaming `scripts/trace_query.py`, 21 standard DOM/BOM spec cards, and strict evidence gates) |
-| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 35-tool MCP manual |
+| `trace-mcp-ts/` | Core MCP server (`v0.8.0`) with dual Streamable HTTP & stdio transports (**36 tools** covering multi-agent isolation, headed default, 8 profiles including **`algo` pure-compute mode** with automatic V8 JIT suppression + **`slice_algo_trace`** sink-anchored backward slicing, Wasm pre/post Linear Memory snapshots, GB-scale streaming summary/sparse-cursor indexing, fixed-budget `browser_stop`, minimal CDP navigation + `preload_script`, `eval_js`, causal call trees, root scheduling, ancestor & `func_id` queries, offline `get_object_detail`, cross-log `search_all`, per-realm+worker host API footprints with cursor pagination, `1→N` script provenance & byte slicing, binary blob list/verify/decode, `Canvas/WebGL/WebAudio` sequence grouping, decision-window probes, deduplicated exceptions, cross-session diff, cross-realm postMessage correlation, HTTP/WebSocket with `request_kind` & independent POST body modes, and Wasm trace inspection; HTTP entry `node dist/node-main.js`, stdio entry `node dist/server-main.js`) |
+| `tracechrome-runtime-analysis/` | Companion Agent Skill for Web security research & browser runtime analysis (integrating the 36-tool TraceChrome MCP forensics & `algo`/`slice_algo_trace` workflow, dual local runtime backends — default Node `assets/rtproxy.js` + optional Python `iv8` C++ V8 runtime guide — streaming `scripts/trace_query.py`, 21 standard DOM/BOM spec cards, and strict evidence gates) |
+| `README.md` | Bilingual (Chinese & English) documentation covering installation, full configuration reference, and the 36-tool MCP manual |
 
 ---
 
@@ -514,9 +526,9 @@ Prebuilt macOS arm64 browser binaries (latest version: **`v0.7.0`**, based on Ch
 
 On Apple Silicon Macs (macOS 12+, Node 18+), download `Chromium.app` from GitHub Releases and build `trace-mcp-ts`.
 
-### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.7.0`)
+### 1.1 Download & Prepare `Chromium.app` (Current Version: `v0.8.0`)
 
-Download `TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.7.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.7.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
+Download `TraceChromium-v0.8.0-149.0.7796.0-arm64-mac.zip` from [GitHub Releases (`v0.8.0` Latest)](https://github.com/ricowu0125/TraceChrome/releases/tag/v0.8.0) and unzip it to obtain `Chromium.app` (check `Chromium.app/Contents/TraceChrome-VERSION.txt` for build version details).
 
 > **Note**:
 > - The release binary uses linker ad-hoc signing and is not notarized. If macOS Gatekeeper blocks the first launch, clear the quarantine attribute:
@@ -762,6 +774,18 @@ Both object-form `trace_profile` and `extra_env` are strictly validated against 
 ---
 
 ## 5. Changelog
+
+### `v0.8.0` (2026-12-04, Pure-Compute Algorithm Execution Trace Kernel Upgrade: `algo` Profile, Operand-Valued Ops / S-Box / Codec Anchors / Wasm Linear Memory Snapshots & Tool #36 `slice_algo_trace`)
+- **Release Archive**: `TraceChromium-v0.8.0-149.0.7796.0-arm64-mac.zip`
+- **Chromium Kernel Algorithm Tracing (5 Upgrades)**:
+  1. **Operand-Valued V8 Ignition Operator Tracing + Automatic JIT Suppression**: `MOZ_DOM_ALGO_TRACE=1` writes async-buffered `algo/trace_algo_process_<pid>.jsonl` with exact `lhs`/`rhs`/`res` (and hex) for `BitwiseXor`/`BitwiseAnd`/`BitwiseOr`/`ShiftLeft`/`ShiftRight`/`ShiftRightLogical`/`BitwiseNot`/`Add`/`Sub`/`Mul`/`Div`/`Mod` (including `*Smi`, 64-bit `BigInt`, and `Math.imul`). `algo` / `jscall-opcode` profiles auto-inject `--js-flags=--no-sparkplug --no-maglev --no-turbofan` to prevent JIT tier-up from dropping Ignition traces.
+  2. **Codec & Memory Boundary Anchors**: Hooks `JSON.stringify`/`JSON.parse`/`encodeURIComponent`/`decodeURIComponent` in V8 C++ builtins (`MOZ_DOM_ALGO_ANCHORS=1`, enabled by default in `full` and `algo`) plus `String.charCodeAt`/`codePointAt`/`fromCharCode`/`TypedArray.*`/`DataView.*` in `algo`, unified with `run.jsonl` `btoa`/`atob`/`TextEncoder`/`TextDecoder`/`SubtleCrypto`/`getRandomValues`.
+  3. **Unified Monotonic `seq` & Network Sink Binding**: `algo`, `run.jsonl`, `wasm`, `ws_bind`, and `net_sink` share `DOMTraceNextSeq()` per renderer process, with `net_sink` emitted on renderer URLLoader dispatch carrying exact `seq`, `origin_call_id`, `method`, and `url`.
+  4. **JS VM Dispatch Tagging & S-Box Keyed Lookups**: Tags `SwitchOnSmiNoFeedback` as `vm_dispatch` for noise collapsing, and records `GetKeyedProperty`/`SetKeyedProperty` on `TypedArray`/`Array`/`String` with exact `key` and `val`.
+  5. **Wasm Exported Function Pre/Post Linear Memory Snapshots (`MOZ_DOM_WASM_MEM_BYTES`, default `256`)**: Safely snapshots linear memory before and after `js_to_wasm` calls via `BackingStore` (`pre_hex`, `post_hex`, `changed`, `diff_bytes`, plus return-pointer snapshots).
+- **`trace-mcp-ts v0.8.0` (35 → 36 Tools)**:
+  - Added **`algo`** trace profile and Tool #36 **`slice_algo_trace`** (`request_key` / `sink_seq_id` / `sink_type` backward slicing across `anchors` / `ops_and_io` / `wasm_io` / `all` modes with `filter_vm_noise=true` and `.dict.jsonl` function enrichment);
+  - Integrated `algo` channel into `get_summary`/`get_records`/`search_all`/`browser_stop`; added `post_body_binary: true` for binary-only POST bodies in `request_body="text"` mode and improved multi-realm PID script-flow `realm_kind` disambiguation.
 
 ### `v0.7.0` (2026-12-04, Cross-Process Atomic JSONL Writer & Request Kind Kernel Hardening + `trace-mcp-ts` 34 → 35 Tools & 6 Forensics Bugfixes)
 - **Release Archive**: `TraceChromium-v0.7.0-149.0.7796.0-arm64-mac.zip`

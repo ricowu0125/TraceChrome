@@ -21,7 +21,7 @@ import { getMgr, sessionOf } from "./control";
 type Args = Record<string, any>;
 type Rec = Record<string, unknown>;
 
-export const LOG_NAMES = ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy", "http_packet"];
+export const LOG_NAMES = ["domtrace", "jscall", "algo", "cookie", "storage", "event", "wasm", "entropy", "http_packet"];
 
 function logPaths(s: Session, log: string): string[] {
   /** log 名 → 文件列表（domtrace = run.jsonl；其余 = <mod>/ 目录收集）。 */
@@ -29,7 +29,7 @@ function logPaths(s: Session, log: string): string[] {
     const p = path.join(s.trace_root, "run.jsonl");
     return fs.existsSync(p) ? [p] : [];
   }
-  if (!["jscall", "cookie", "storage", "event", "wasm", "entropy"].includes(log)) {
+  if (!["jscall", "algo", "cookie", "storage", "event", "wasm", "entropy"].includes(log)) {
     throw new ToolError(`unknown log '${log}'; one of ${LOG_NAMES}`);
   }
   return collectLogFiles(s.trace_root, log);
@@ -201,7 +201,7 @@ tool(
       session_id: { type: "string" },
       log: {
         type: "string",
-        enum: ["all", "domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy", "http_packet"],
+        enum: ["all", "domtrace", "jscall", "algo", "cookie", "storage", "event", "wasm", "entropy", "http_packet"],
         default: "all",
       },
     },
@@ -420,7 +420,7 @@ tool(
       session_id: { type: "string" },
       log: {
         type: "string",
-        enum: ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"],
+        enum: ["domtrace", "jscall", "algo", "cookie", "storage", "event", "wasm", "entropy"],
         default: "domtrace",
       },
       since_seq: { type: "integer", description: "shorthand for filters.since_seq (inclusive)" },

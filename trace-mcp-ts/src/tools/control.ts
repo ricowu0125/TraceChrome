@@ -92,19 +92,22 @@ tool(
       trace_profile: {
         default: "full",
         description:
-          "profile name (minimal|dom|jscall|jscall-opcode|wasm|network|full; default 'full') " +
+          "profile name (minimal|dom|jscall|jscall-opcode|wasm|network|full|algo; default 'full') " +
           "or explicit MOZ_DOM_* env map. Gear overview: " +
           "'full' (DEFAULT, recommended)=ALL channels enabled cleanly with async jscall writer & 320-call hot-loop folding " +
           "(DOM + 60+ host value objects + blobs/ binary dumps + Promise .then() async lineage + JS call tree/dict/sources + " +
-          "URLLoader 16MB auto-decompressed HTTP + WebSocket + Wasm dump/insn/call + entropy Date.now/performance.now/Math.random/crypto + " +
-          "caught exception_throw + Reflect/Intl/iterator + unfiltered high-freq APIs, everything except per-bytecode opcode trace); " +
+          "URLLoader 16MB auto-decompressed HTTP + WebSocket + Wasm dump/insn/call + Wasm pre/post memory snapshots + " +
+          "codec anchors JSON.stringify/parse/encodeURIComponent + entropy + caught exception_throw + Reflect/Intl/iterator + unfiltered high-freq APIs); " +
+          "'algo'=full + V8 Ignition operand-valued operators (BitwiseXor/And/Or/Shift/Add/Sub/Mul/Mod/BigInt/Math.imul), " +
+          "S-Box table lookups (GetKeyedProperty/SetKeyedProperty), VM switch dispatch tagging (SwitchOnSmiNoFeedback), " +
+          "codec/TypedArray/DataView anchors, AND automatic --js-flags=--no-sparkplug --no-maglev --no-turbofan to prevent JIT escape (pair with slice_algo_trace); " +
           "'network'=jscall+HTTP+WebSocket; 'wasm'=jscall+Wasm; 'jscall'=dom+JS call tree/dict/sources; " +
           "'dom'=DOM+event+storage+cookie; 'minimal'=DOM get/set only; " +
-          "'jscall-opcode'=jscall+per-bytecode trace (huge output, only when bytecode-level trace is needed).",
+          "'jscall-opcode'=jscall+per-bytecode trace (auto-disables JIT; huge output).",
         oneOf: [
           {
             type: "string",
-            enum: ["minimal", "dom", "jscall", "jscall-opcode", "wasm", "network", "full"],
+            enum: ["minimal", "dom", "jscall", "jscall-opcode", "wasm", "network", "full", "algo"],
           },
           { type: "object" },
         ],
@@ -281,7 +284,7 @@ tool(
   const classifyCategory = (rel: string): string => {
     const first = rel.split(path.sep)[0] || "";
     if (rel === "run.jsonl") return "domtrace";
-    if (["jscall", "http_packet", "blobs", "cookie", "storage", "event", "wasm", "entropy"].includes(first)) {
+    if (["jscall", "algo", "http_packet", "blobs", "cookie", "storage", "event", "wasm", "entropy"].includes(first)) {
       return first;
     }
     return "other";

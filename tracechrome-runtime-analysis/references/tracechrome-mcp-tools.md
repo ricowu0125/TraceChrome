@@ -1,6 +1,6 @@
-# TraceChrome MCP 与全通道日志取证手册（`v0.7.0` · 35 工具）
+# TraceChrome MCP 与全通道日志取证手册（`v0.8.0` · 36 工具）
 
-本文档指导 Agent 如何通过 **TraceChrome MCP（`v0.7.0`，35 个工具）** 采集并精准查询真实 Chromium `149.0.7796.0`（macOS arm64）内核级跟踪证据，彻底替代传统手工抓包与外挂浏览器重放方式。
+本文档指导 Agent 如何通过 **TraceChrome MCP（`v0.8.0`，36 个工具）** 采集并精准查询真实 Chromium `149.0.7796.0`（macOS arm64）内核级跟踪证据，彻底替代传统手工抓包与外挂浏览器重放方式。
 
 ---
 
@@ -26,6 +26,8 @@
 │   ├── trace_jscall_process_<pid>.dict.jsonl # 函数级字典（func_id → name/url/line/column/key，低 32 位为函数偏移）
 │   ├── script_<sha256>_<len>.js              # 首次执行的页面/外链 JS 源码落盘
 │   └── eval_<sha256>_<len>.js                # 动态 eval / new Function 源码落盘
+├── algo/
+│   └── trace_algo_process_<pid>.jsonl        # v0.8.0 算法纯算通道（与 run.jsonl/wasm 共用全局单调 seq）：algo_op（位运算/算术/BigInt/Math.imul 带 lhs/rhs/res 及 hex）、algo_table（S-Box GetKeyedProperty/SetKeyedProperty）、vm_dispatch（SwitchOnSmiNoFeedback）、algo_anchor（JSON/URI/String/TypedArray/DataView）、net_sink（发包全局 seq 锚点）
 ├── cookie/trace_cookie_process_<pid>.jsonl   # document.cookie 与 Set-Cookie 读写/发送决策
 ├── storage/trace_storage_process_<pid>.jsonl # localStorage/sessionStorage (storageOps, 带 origin_call_id) 与 IndexedDB (indexedDBOps)
 ├── event/trace_event_process_<pid>.jsonl     # eventListenerAdds / eventListenerCalls / event_dispatch
@@ -71,14 +73,15 @@
   - `headless: true`（仅特殊无头/CI 场景显式指定）：后台静默运行（附加 `--headless --disable-gpu`）；未传 `url` 时默认打开 `about:blank` 避免 `chrome://newtab` 噪声。
 - **主动触发降级/交互分支采证（`v0.5.0`）**：
   - 先 `browser_start(trace_profile="full", headless=false)`（不传 `url` 停在 `about:blank`），再调用 `browser_navigate(url="https://target.example/", preload_script="...")`，通过 CDP `Page.addScriptToEvaluateOnNewDocument` 在页面任何脚本执行前注入受控宿主替换脚本（如降级 Canvas/TextMetrics/GPU），主动触发低信任/交互分支并采集决策路径（**`preload_script` 仅用于采证，严禁用于交付**）。
-- **7 档 `trace_profile`**：
+- **8 档 `trace_profile`**：
   - `minimal`：仅 DOM `get`/`set`
   - `dom`：DOM + event + storage + cookie
   - `jscall`：`dom` + JS 调用树 + 字典 + 源码落盘
-  - `jscall-opcode`：`jscall` + V8 逐条字节码（体积巨大，务必配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定脚本）
+  - `jscall-opcode`：`jscall` + V8 逐条字节码（自动关 JIT；体积巨大，务必配合 `extra_env.MOZ_DOM_JSCALL_OPCODE_URL` 限定脚本）
   - `wasm`：`jscall` + Wasm dump/insn/calls
   - `network`：`jscall` + URLLoader 原始报文（16MB 自动解压 + `requestKind` 来源分类）+ WebSocket
-  - `full`（**默认**）：除逐字节码外的**全部通道** + `entropy` + `exception_throw` + `reflect`/`intl` + 全量 `MOZ_DOM_TRACE_UNFILTER` 豁免
+  - `full`（**默认**）：除逐字节码外的**全部通道** + `JSON.stringify`/`parse`/`encodeURIComponent` 编解码锚点 + Wasm 线性内存前后快照（256B）+ `entropy` + `exception_throw` + `reflect`/`intl` + 全量 `MOZ_DOM_TRACE_UNFILTER` 豁免
+  - `algo`（`v0.8.0` 纯算档）：`full` 全部通道 + V8 Ignition 带操作数值运算符（`BitwiseXor`/`And`/`Or`/`Shift`/`Add`/`Sub`/`Mul`/`Mod`/`BigInt`/`Math.imul`）+ S-Box 查表（`GetKeyedProperty`/`SetKeyedProperty`）+ VM 分发标记（`SwitchOnSmiNoFeedback`）+ 编解码/缓冲区锚点 + **自动注入 `--js-flags=--no-sparkplug --no-maglev --no-turbofan` 防 JIT 逃逸**（可配合 `MOZ_DOM_ALGO_URL` 仅追踪目标脚本）
 
 ### 2. 关键 `extra_env` 调优参数（仅在 `browser_start` 启动期生效）
 | 变量名 | 默认值 | 什么时候需要调整 |
@@ -102,9 +105,9 @@
 
 ---
 
-## 三、`v0.7.0` 35 工具小输出优先取证范式
+## 三、`v0.8.0` 36 工具小输出优先取证范式
 
-严格遵循：**`get_summary` → 高阶聚合/专查（`get_api_footprint` / `get_object_detail` / `list_scripts` / `search_all` / `get_exceptions` / `get_messages` / `get_http_flows` / `get_canvas_sequences` / `get_decision_probe`）→ 单条钻取（`get_call_detail` / `get_calls_by_func` / `get_request_detail` / `get_script_source` / `get_blob` / `get_records`）**。
+严格遵循：**`get_summary` → 高阶聚合/专查（`slice_algo_trace` / `get_api_footprint` / `get_object_detail` / `list_scripts` / `search_all` / `get_exceptions` / `get_messages` / `get_http_flows` / `get_canvas_sequences` / `get_decision_probe`）→ 单条钻取（`get_call_detail` / `get_calls_by_func` / `get_request_detail` / `get_script_source` / `get_blob` / `get_records`）**。
 
 ### 1. 全局概览与资产盘点
 - **`get_summary(log="all")`**
@@ -141,6 +144,8 @@
   - `filters` 支持 `interface` 通配符（如 `"GPU*"`）、`interfaces`、`exclude_interfaces`、`members`、`since_seq`/`until_seq`、`worker_instance_id`、`exception_name`、`stack_func`、`stack_col_gte`/`stack_col_lte`；
   - 支持 `exclude_fields`（如 `["stack","thisObj"]`）、`where.*.contains` 对对象值自动序列化匹配、以及 `max_bytes_per_field: 0` 在 `compact` 模式下也不截断值；
   - `promise_settle` 携带 `registered_by_call_id`/`registered_at_seq`/`register_stack`，配套 `.then()` 回调在 `jscall` 携带 `async_origin_call_id`/`async_promise_id`。
+- **`slice_algo_trace(sink_seq_id?, request_key?, sink_type="any", url_contains?, pid?, window=5000, since_seq?, until_seq?, mode="anchors"|"ops_and_io"|"wasm_io"|"all", filter_vm_noise=true, op_filter?, func_id?, call_id?, limit=200, cursor?)`**（`v0.8.0` 新增）
+  - **推荐两步纯算工作流**：① 先按目标发包 `request_key` 调 `mode="anchors"`，在统一 `seq` 时间轴上拿到 `JSON.stringify → TextEncoder → TypedArray/DataView → wasm_call → encodeURIComponent → btoa → net_sink` 的精确起止 `seq`；② 再对目标 `since_seq..until_seq` 调 `mode="ops_and_io"`（`filter_vm_noise=true` 自动折叠 VM 分发噪声）拉取带操作数真值的位运算、`Math.imul`、BigInt 与 S-Box 查表，或 `mode="wasm_io"` 查看 Wasm 导出函数入参/出参线性内存前后快照与字节 diff。
 - **`get_websocket_handshakes` / `get_websocket_frames` / `get_wasm`**
 
 ---

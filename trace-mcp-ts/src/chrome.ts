@@ -194,6 +194,26 @@ export interface StartResult {
   proc?: ChildProcess;
 }
 
+export function appendAlgoJitFlags(argv: string[], env: NodeJS.ProcessEnv): void {
+  // v0.8.0：开启算法纯算或逐字节码追踪时强制禁用 V8 JIT 分层编译，防止热点循环逃逸 Ignition
+  const needsNoJit =
+    env["MOZ_DOM_ALGO_TRACE"] === "1" ||
+    env["MOZ_DOM_JSCALL_OPCODE_TRACE"] === "1" ||
+    Boolean(env["MOZ_DOM_JSCALL_OPCODE_URL"]);
+  if (!needsNoJit) return;
+  const required = ["--no-sparkplug", "--no-maglev", "--no-turbofan"];
+  const idx = argv.findIndex((a) => a.startsWith("--js-flags="));
+  if (idx >= 0) {
+    let cur = argv[idx].slice("--js-flags=".length);
+    for (const f of required) {
+      if (!cur.includes(f)) cur = cur ? `${cur} ${f}` : f;
+    }
+    argv[idx] = `--js-flags=${cur}`;
+  } else {
+    argv.push(`--js-flags=${required.join(" ")}`);
+  }
+}
+
 export function startChrome(
   mgr: SessionManager,
   s: Session,
@@ -228,6 +248,7 @@ export function startChrome(
     `--remote-debugging-port=${devtoolsPort}`,
   );
   if (extraArgs) argv.push(...extraArgs);
+  appendAlgoJitFlags(argv, env);
   argv.push(url || "about:blank");
 
   const chromeLogPath = path.join(s.trace_root, "chrome.log");
@@ -321,6 +342,7 @@ export async function startChromeAsync(
     `--remote-debugging-port=${devtoolsPort}`,
   );
   if (extraArgs) argv.push(...extraArgs);
+  appendAlgoJitFlags(argv, env);
   argv.push(url || "about:blank");
 
   const chromeLogPath = path.join(s.trace_root, "chrome.log");

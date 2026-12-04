@@ -708,7 +708,8 @@ export function loadContextRegistry(traceRoot: string): ContextRegistry {
     streamLines(runPath, (line) => {
       const isCtx = line.includes('"context_init"');
       const isNet = line.includes('"fetch"') || line.includes('"send"') || line.includes('"sendBeacon"') ||
-        line.includes('"importScripts"') || line.includes('"XMLHttpRequest"') || line.includes('"addEventListener"');
+        line.includes('"importScripts"') || line.includes('"XMLHttpRequest"') || line.includes('"addEventListener"') ||
+        line.includes('"HTMLScriptElement"') || line.includes('"appendChild"') || line.includes('"insertBefore"');
       const isWorkerOrBlob = line.includes('"Worker"') || line.includes('"Blob"') || line.includes('"createObjectURL"');
       if (!isCtx && !isNet && !isWorkerOrBlob) return;
 
@@ -729,8 +730,15 @@ export function loadContextRegistry(traceRoot: string): ContextRegistry {
       const seq = typeof rec["seq"] === "number" ? rec["seq"] : 0;
       const ts = typeof rec["ts"] === "number" ? rec["ts"] : 0;
 
-      // T01/T03: record (pid, origin_call_id) -> (context_id, tid, interface) for network & addEventListener call sites
-      if (pid > 0 && oci > 0 && (TRACKED_CALL_MEMBERS.has(member) || iface === "XMLHttpRequest" || isWorkerGlobalInterface(iface))) {
+      // T01/T03 + v0.8.0: record (pid, origin_call_id) -> (context_id, tid, interface) for network, script-insert & addEventListener call sites
+      if (pid > 0 && oci > 0 && (
+        TRACKED_CALL_MEMBERS.has(member) ||
+        iface === "XMLHttpRequest" ||
+        iface === "HTMLScriptElement" ||
+        member === "appendChild" ||
+        member === "insertBefore" ||
+        isWorkerGlobalInterface(iface)
+      )) {
         const stack = Array.isArray(rec["stack"]) && rec["stack"].length > 0 ? (rec["stack"][0] as Rec) : null;
         reg.recordCallContext(pid, oci, {
           context_id: cid,

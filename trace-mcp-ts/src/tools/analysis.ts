@@ -2503,8 +2503,8 @@ tool(
       case_insensitive: { type: "boolean", default: false },
       logs: {
         type: "array",
-        items: { type: "string", enum: ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"] },
-        description: "subset of logs to search (default: all 7 JSONL logs)",
+        items: { type: "string", enum: ["domtrace", "jscall", "algo", "cookie", "storage", "event", "wasm", "entropy"] },
+        description: "subset of logs to search (default: all JSONL logs)",
       },
       pid: { type: "integer" },
       since_seq: { type: "integer" },
@@ -2529,7 +2529,7 @@ tool(
     }
   }
   const needleLower = ci ? query.toLowerCase() : query;
-  const allLogs = ["domtrace", "jscall", "cookie", "storage", "event", "wasm", "entropy"];
+  const allLogs = ["domtrace", "jscall", "algo", "cookie", "storage", "event", "wasm", "entropy"];
   const wantLogs: string[] = Array.isArray(args["logs"]) && args["logs"].length > 0
     ? args["logs"].map(String).filter((x) => allLogs.includes(x))
     : allLogs;
@@ -2811,6 +2811,446 @@ tool(
   }, { traceRoot: s.trace_root, toolName: "get_object_detail" });
 });
 
+// ============================================================================
+// v0.8.0: slice_algo_trace — Sink-anchored backward slicing of operand-valued
+// operators, S-Box table lookups, codec anchors, and Wasm linear memory I/O
+// ============================================================================
+const DOM_ALGO_BOUNDARY_MEMBERS = new Set([
+  "btoa", "atob", "encode", "decode", "encodeInto",
+  "digest", "encrypt", "decrypt", "sign", "verify", "importKey", "deriveBits", "deriveKey",
+  "getRandomValues", "randomUUID",
+  "send", "fetch", "sendBeacon", "set cookie",
+]);
+
+const DOM_ALGO_BOUNDARY_INTERFACES = new Set([
+  "TextEncoder", "TextDecoder", "SubtleCrypto", "Crypto",
+  "XMLHttpRequest", "WebSocket", "Window", "WorkerGlobalScope",
+  "DedicatedWorkerGlobalScope", "Document",
+]);
+
+function isDomBoundaryRecord(rec: Rec): boolean {
+  const iface = String(rec["interface"] || "");
+  const member = String(rec["member"] || "");
+  if (DOM_ALGO_BOUNDARY_MEMBERS.has(member)) {
+    if (member === "send") return iface === "XMLHttpRequest" || iface === "WebSocket";
+    if (member === "set cookie") return iface === "Document";
+    if (member === "fetch" || member === "btoa" || member === "atob") {
+      return DOM_ALGO_BOUNDARY_INTERFACES.has(iface);
+    }
+    return true;
+  }
+  return false;
+}
+
+function isSinkMatch(rec: Rec, sinkType: string, urlContains: string): boolean {
+  const rtype = String(rec["type"] || "");
+  const iface = String(rec["interface"] || "");
+  const member = String(rec["member"] || "");
+  const url = String(rec["url"] || (Array.isArray(rec["args"]) ? rec["args"][0] : "") || "");
+  if (urlContains && !url.includes(urlContains)) return false;
+  if (rtype === "net_sink") {
+    return sinkType === "any" || sinkType === "fetch" || sinkType === "xhr";
+  }
+  if (rtype === "ws_bind" || (iface === "WebSocket" && member === "send")) {
+    return sinkType === "any" || sinkType === "websocket";
+  }
+  if (iface === "XMLHttpRequest" && member === "send") {
+    return sinkType === "any" || sinkType === "xhr";
+  }
+  if (member === "fetch" && DOM_ALGO_BOUNDARY_INTERFACES.has(iface)) {
+    return sinkType === "any" || sinkType === "fetch";
+  }
+  if (iface === "Document" && member === "set cookie") {
+    return sinkType === "any" || sinkType === "cookie";
+  }
+  return false;
+}
+
+tool(
+  "slice_algo_trace",
+  "Algorithm/pure-compute backward slicer (v0.8.0): anchors on a network/cookie sink " +
+  "(via sink_seq_id, HTTP request_key, or sink_type+url_contains) and merges unified-seq " +
+  "events across algo/trace_algo_process_*.jsonl (operand-valued Bitwise/Arith/BigInt/Math.imul ops, " +
+  "S-Box GetKeyedProperty/SetKeyedProperty lookups, JSON/URI/String/TypedArray/DataView anchors, " +
+  "SwitchOnSmiNoFeedback VM dispatch), run.jsonl (btoa/atob/TextEncoder/SubtleCrypto/getRandomValues/XHR/fetch/WS/cookie), " +
+  "and wasm/trace_wasm_process_*.jsonl (exported Wasm pre/post Linear Memory snapshots). " +
+  "Workflow: start with mode='anchors' to bracket plaintext->compress->encrypt->encode seq range, " +
+  "then query mode='ops_and_io' (with filter_vm_noise=true) or mode='wasm_io' on that exact seq window.",
+  {
+    type: "object",
+    properties: {
+      session_id: { type: "string" },
+      sink_seq_id: { type: "integer", description: "target global seq_id to slice backward from (uses [sink_seq_id - window, sink_seq_id])" },
+      request_key: { type: "string", description: "optional HTTP request_key from get_http_flows; auto-resolves (origin_pid, origin_call_id) -> sink_seq_id" },
+      sink_type: { type: "string", enum: ["any", "fetch", "xhr", "websocket", "cookie"], default: "any", description: "auto-locate latest matching sink when neither sink_seq_id nor request_key nor since_seq is provided" },
+      url_contains: { type: "string", description: "optional URL substring filter when auto-locating sink via sink_type" },
+      pid: { type: "integer", description: "optional renderer PID filter (auto-inferred from resolved sink when omitted)" },
+      window: { type: "integer", default: 5000, description: "backward seq window size from sink_seq_id (1..50000; default 5000)" },
+      since_seq: { type: "integer", description: "explicit lower bound global seq (overrides sink_seq_id - window)" },
+      until_seq: { type: "integer", description: "explicit upper bound global seq (overrides sink_seq_id)" },
+      mode: {
+        type: "string",
+        enum: ["anchors", "ops_and_io", "wasm_io", "all"],
+        default: "anchors",
+        description: "'anchors' (default)=codec/crypto/buffer/wasm/sink boundaries only; 'ops_and_io'=operand-valued ops + S-Box lookups + anchors + wasm_io; 'wasm_io'=Wasm calls & Linear Memory snapshots only; 'all'=includes vm_dispatch",
+      },
+      filter_vm_noise: {
+        type: "boolean",
+        default: true,
+        description: "collapse repetitive SwitchOnSmiNoFeedback VM dispatch runs and adjacent trivial +/-1 sp-increment noise while keeping all bitwise/imul/S-Box/anchor records",
+      },
+      op_filter: {
+        type: "array",
+        items: { type: "string" },
+        description: "optional list of op names to keep (e.g. ['BitwiseXor', 'Math.imul', 'GetKeyedProperty', 'JSON.stringify'])",
+      },
+      func_id: { type: "integer", description: "optional filter by JS dict func_id" },
+      call_id: { type: "integer", description: "optional filter by JS call_id / origin_call_id" },
+      limit: { type: "integer", default: 200, description: "max events returned per page (1..1000)" },
+      cursor: { type: "string", description: "pagination cursor from previous next_cursor" },
+    },
+  },
+)(function sliceAlgoTrace(this: void, args: Args, mgr?: any): Rec {
+  const s = sessionOf(args, mgr || getMgr());
+  const mode = String(args["mode"] || "anchors") as "anchors" | "ops_and_io" | "wasm_io" | "all";
+  const filterVmNoise = args["filter_vm_noise"] !== false;
+  const windowSize = Math.min(Math.max(Number(args["window"] ?? 5000), 1), 50000);
+  const limit = Math.min(Math.max(Number(args["limit"] ?? 200), 1), 1000);
+  const cur = args["cursor"] ? decodeCursor(args["cursor"]) as Rec : {};
+  const skip = typeof cur["skip"] === "number" ? cur["skip"] : 0;
+  const opFilterSet = Array.isArray(args["op_filter"]) && args["op_filter"].length > 0
+    ? new Set(args["op_filter"].map(String))
+    : null;
+  const wantFuncId = args["func_id"] !== undefined && args["func_id"] !== null ? Number(args["func_id"]) : null;
+  const wantCallId = args["call_id"] !== undefined && args["call_id"] !== null ? Number(args["call_id"]) : null;
+
+  let wantPid = args["pid"] !== undefined && args["pid"] !== null ? Number(args["pid"]) : null;
+  let resolvedSink: Rec | null = null;
+  let untilSeq = args["until_seq"] !== undefined && args["until_seq"] !== null ? Number(args["until_seq"]) : null;
+  let sinceSeq = args["since_seq"] !== undefined && args["since_seq"] !== null ? Number(args["since_seq"]) : null;
+
+  const algoPaths = collectLogFiles(s.trace_root, "algo");
+  const wasmPaths = collectLogFiles(s.trace_root, "wasm");
+  const runPath = path.join(s.trace_root, "run.jsonl");
+
+  // 1. Resolve sink_seq_id from request_key or sink_type if needed
+  let targetOriginCallId: number | null = null;
+  if (args["request_key"] && untilSeq === null && args["sink_seq_id"] === undefined) {
+    const flows = hp.HttpFlows.load(s.trace_root);
+    const hit = flows.find(String(args["request_key"]));
+    if (!hit) throw new ToolError(`request_key not found: ${args["request_key"]}`);
+    const opid = typeof hit["originPid"] === "number" ? hit["originPid"] : 0;
+    const oci = typeof hit["originCallId"] === "number" ? hit["originCallId"] : 0;
+    if (opid > 0 && wantPid === null) wantPid = opid;
+    if (oci > 0) targetOriginCallId = oci;
+    resolvedSink = {
+      source: "request_key",
+      request_key: String(args["request_key"]),
+      url: hit["url"],
+      method: hit["method"],
+      origin_pid: opid,
+      origin_call_id: oci,
+    };
+  }
+
+  if (args["sink_seq_id"] !== undefined && args["sink_seq_id"] !== null) {
+    untilSeq = Number(args["sink_seq_id"]);
+    if (sinceSeq === null) sinceSeq = Math.max(0, untilSeq - windowSize);
+  } else if (targetOriginCallId !== null) {
+    // Match exact net_sink in algo/*.jsonl or fetch/XHR.send in run.jsonl for (wantPid, targetOriginCallId)
+    let bestSeq = -1;
+    const scanForOrigin = (p: string) => {
+      if (!fs.existsSync(p)) return;
+      streamLines(p, (line) => {
+        if (!line.includes(`"origin_call_id":${targetOriginCallId}`) && !line.includes(`"call_id":${targetOriginCallId}`)) return;
+        let rec: Rec;
+        try { rec = JSON.parse(line) as Rec; } catch { return; }
+        if (wantPid !== null && typeof rec["pid"] === "number" && rec["pid"] !== wantPid) return;
+        const rseq = typeof rec["seq"] === "number" ? rec["seq"] : -1;
+        if (rseq > bestSeq) {
+          bestSeq = rseq;
+          resolvedSink = {
+            ...(resolvedSink || {}),
+            seq: rseq,
+            pid: rec["pid"],
+            type: rec["type"],
+            op: rec["op"] || rec["member"],
+            url: rec["url"] || (resolvedSink ? resolvedSink["url"] : undefined),
+          };
+        }
+      });
+    };
+    for (const p of algoPaths) scanForOrigin(p);
+    if (bestSeq < 0) scanForOrigin(runPath);
+    if (bestSeq >= 0) {
+      untilSeq = bestSeq;
+      if (sinceSeq === null) sinceSeq = Math.max(0, untilSeq - windowSize);
+    }
+  } else if (sinceSeq === null && untilSeq === null) {
+    // Auto-find latest matching sink when sink_type or url_contains is given (or default latest sink)
+    const sinkType = String(args["sink_type"] || "any");
+    const urlContains = String(args["url_contains"] || "");
+    let bestSeq = -1;
+    const scanSink = (p: string) => {
+      if (!fs.existsSync(p)) return;
+      streamLines(p, (line) => {
+        if (!line.includes('"net_sink"') && !line.includes('"ws_bind"') &&
+            !line.includes('"send"') && !line.includes('"fetch"') && !line.includes('"set cookie"')) return;
+        let rec: Rec;
+        try { rec = JSON.parse(line) as Rec; } catch { return; }
+        if (wantPid !== null && typeof rec["pid"] === "number" && rec["pid"] !== wantPid) return;
+        if (!isSinkMatch(rec, sinkType, urlContains)) return;
+        const rseq = typeof rec["seq"] === "number" ? rec["seq"] : -1;
+        if (rseq > bestSeq) {
+          bestSeq = rseq;
+          resolvedSink = {
+            source: "auto_sink",
+            seq: rseq,
+            pid: rec["pid"],
+            type: rec["type"],
+            interface: rec["interface"],
+            member: rec["member"],
+            method: rec["method"],
+            url: rec["url"] || (Array.isArray(rec["args"]) ? rec["args"][0] : undefined),
+            origin_call_id: rec["origin_call_id"],
+          };
+        }
+      });
+    };
+    for (const p of algoPaths) scanSink(p);
+    scanSink(runPath);
+    if (bestSeq >= 0) {
+      untilSeq = bestSeq;
+      sinceSeq = Math.max(0, untilSeq - windowSize);
+      if (wantPid === null && resolvedSink && typeof resolvedSink["pid"] === "number") {
+        wantPid = resolvedSink["pid"] as number;
+      }
+    }
+  }
+
+  // Load func_id dictionary per PID for readable enrichment
+  const dictCache = new Map<number, FuncDict | null>();
+  const getFuncName = (pid: number, funcId: number): { name?: string; url?: string } | null => {
+    if (!pid || !funcId) return null;
+    if (!dictCache.has(pid)) {
+      const dp = path.join(s.trace_root, "jscall", `trace_jscall_process_${pid}.dict.jsonl`);
+      dictCache.set(pid, fs.existsSync(dp) ? new FuncDict(dp) : null);
+    }
+    const fd = dictCache.get(pid);
+    const entry = fd ? fd.get(funcId) : null;
+    if (!entry) return null;
+    return {
+      ...(entry.name ? { name: entry.name } : {}),
+      ...(entry.url ? { url: entry.url } : {}),
+    };
+  };
+
+  // 2. Collect merged events in [sinceSeq, untilSeq]
+  const rawEvents: Rec[] = [];
+  const inRange = (rec: Rec): boolean => {
+    const p = typeof rec["pid"] === "number" ? rec["pid"] : 0;
+    if (wantPid !== null && p !== wantPid) return false;
+    const sq = typeof rec["seq"] === "number" ? rec["seq"] : null;
+    if (sq !== null) {
+      if (sinceSeq !== null && sq < sinceSeq) return false;
+      if (untilSeq !== null && sq > untilSeq) return false;
+    }
+    if (wantFuncId !== null && rec["func_id"] !== wantFuncId) return false;
+    if (wantCallId !== null) {
+      const cid = rec["call_id"] ?? rec["origin_call_id"];
+      if (cid !== wantCallId) return false;
+    }
+    return true;
+  };
+
+  // 2a. algo/*.jsonl
+  if (mode !== "wasm_io") {
+    for (const p of algoPaths) {
+      const fpid = pidFromFilename(p, "algo");
+      if (wantPid !== null && fpid !== null && fpid !== wantPid) continue;
+      streamLines(p, (line) => {
+        let rec: Rec;
+        try { rec = JSON.parse(line) as Rec; } catch { return; }
+        if (!inRange(rec)) return;
+        const rtype = String(rec["type"] || "");
+        if (mode === "anchors" && rtype !== "algo_anchor" && rtype !== "net_sink" && rtype !== "ws_bind") {
+          return;
+        }
+        if (mode === "ops_and_io" && rtype === "vm_dispatch" && !filterVmNoise) {
+          return;
+        }
+        if (opFilterSet && rtype !== "net_sink" && rtype !== "ws_bind") {
+          const op = String(rec["op"] || "");
+          if (!opFilterSet.has(op)) return;
+        }
+        const enriched: Rec = { _channel: "algo", ...rec };
+        const fid = typeof rec["func_id"] === "number" ? rec["func_id"] : 0;
+        const rpid = typeof rec["pid"] === "number" ? rec["pid"] : (fpid || 0);
+        const fn = getFuncName(rpid, fid);
+        if (fn) enriched["func"] = fn;
+        rawEvents.push(enriched);
+      });
+    }
+  }
+
+  // 2b. run.jsonl boundary anchors (btoa/atob/TextEncoder/SubtleCrypto/getRandomValues/XHR/fetch/WS/cookie)
+  if (mode !== "wasm_io" && fs.existsSync(runPath)) {
+    streamLines(runPath, (line) => {
+      if (!line.includes('"btoa"') && !line.includes('"atob"') &&
+          !line.includes('"TextEncoder"') && !line.includes('"TextDecoder"') &&
+          !line.includes('"SubtleCrypto"') && !line.includes('"getRandomValues"') &&
+          !line.includes('"XMLHttpRequest"') && !line.includes('"WebSocket"') &&
+          !line.includes('"fetch"') && !line.includes('"set cookie"') && !line.includes('"sendBeacon"')) {
+        return;
+      }
+      let rec: Rec;
+      try { rec = JSON.parse(line) as Rec; } catch { return; }
+      if (!inRange(rec)) return;
+      if (!isDomBoundaryRecord(rec)) return;
+      const opName = `${String(rec["interface"] || "")}.${String(rec["member"] || "")}`;
+      if (opFilterSet && !opFilterSet.has(opName) && !opFilterSet.has(String(rec["member"] || ""))) return;
+      rawEvents.push({
+        _channel: "domtrace",
+        seq: rec["seq"],
+        ts: rec["ts"],
+        pid: rec["pid"],
+        call_id: rec["origin_call_id"],
+        type: "dom_anchor",
+        op: opName,
+        ...(rec["args"] !== undefined ? { args: rec["args"] } : {}),
+        ...(rec["value"] !== undefined ? { res: rec["value"] } : {}),
+        ...(rec["bufferSummary"] !== undefined ? { bufferSummary: rec["bufferSummary"] } : {}),
+        ...(rec["argBuffers"] !== undefined ? { argBuffers: rec["argBuffers"] } : {}),
+      });
+    });
+  }
+
+  // 2c. wasm/*.jsonl (wasm_call with mem_snapshots)
+  for (const p of wasmPaths) {
+    const fpid = pidFromFilename(p, "wasm");
+    if (wantPid !== null && fpid !== null && fpid !== wantPid) continue;
+    streamLines(p, (line) => {
+      if (!line.includes('"wasm_call"')) return;
+      let rec: Rec;
+      try { rec = JSON.parse(line) as Rec; } catch { return; }
+      if (!inRange(rec)) return;
+      const opName = `wasm:${String(rec["export_name"] || rec["func_index"] || "")}`;
+      if (opFilterSet && !opFilterSet.has(opName) && !opFilterSet.has("wasm_call")) return;
+      rawEvents.push({
+        _channel: "wasm",
+        seq: rec["seq"],
+        ts: rec["ts"],
+        pid: rec["pid"],
+        call_id: rec["origin_call_id"],
+        type: "wasm_io",
+        op: opName,
+        boundary: rec["boundary"],
+        func_index: rec["func_index"],
+        sig: rec["sig"],
+        args: rec["args"],
+        return_value: rec["return_value"],
+        ...(rec["mem_snapshots"] !== undefined ? { mem_snapshots: rec["mem_snapshots"] } : {}),
+        duration_us: rec["duration_us"],
+      });
+    });
+  }
+
+  // 3. Sort chronologically by unified global seq (fallback ts)
+  rawEvents.sort((a, b) => {
+    const sa = typeof a["seq"] === "number" ? a["seq"] : Number.MAX_SAFE_INTEGER;
+    const sb = typeof b["seq"] === "number" ? b["seq"] : Number.MAX_SAFE_INTEGER;
+    if (sa !== sb) return sa - sb;
+    return (Number(a["ts"]) || 0) - (Number(b["ts"]) || 0);
+  });
+
+  // 4. Optional VM dispatcher noise folding (collapses SwitchOnSmiNoFeedback + adjacent sp++ AddSmi/SubSmi(1))
+  let events: Rec[] = rawEvents;
+  let vmCollapsedCount = 0;
+  if (filterVmNoise && (mode === "ops_and_io" || mode === "all")) {
+    const folded: Rec[] = [];
+    let pendingDispatchCount = 0;
+    let pendingFirstSeq: number | null = null;
+    let pendingLastSeq: number | null = null;
+    const flushPending = () => {
+      if (pendingDispatchCount > 0) {
+        if (mode === "all") {
+          folded.push({
+            type: "vm_dispatch_collapsed",
+            collapsed_count: pendingDispatchCount,
+            seq_range: [pendingFirstSeq, pendingLastSeq],
+          });
+        }
+        vmCollapsedCount += pendingDispatchCount;
+        pendingDispatchCount = 0;
+        pendingFirstSeq = null;
+        pendingLastSeq = null;
+      }
+    };
+    for (let i = 0; i < rawEvents.length; i++) {
+      const ev = rawEvents[i];
+      const t = String(ev["type"] || "");
+      const op = String(ev["op"] || "");
+      const isVmSwitch = t === "vm_dispatch";
+      // Detect trivial VM stack-pointer / pc-pointer step: AddSmi/SubSmi with rhs === 1 adjacent to vm_dispatch
+      const isTrivialStep =
+        t === "algo_op" &&
+        (op === "AddSmi" || op === "SubSmi") &&
+        ev["rhs"] === 1 &&
+        ((i > 0 && rawEvents[i - 1]["type"] === "vm_dispatch") ||
+         (i + 1 < rawEvents.length && rawEvents[i + 1]["type"] === "vm_dispatch"));
+      if (isVmSwitch || isTrivialStep) {
+        const sq = typeof ev["seq"] === "number" ? ev["seq"] : null;
+        if (pendingFirstSeq === null) pendingFirstSeq = sq;
+        pendingLastSeq = sq;
+        pendingDispatchCount++;
+      } else {
+        flushPending();
+        folded.push(ev);
+      }
+    }
+    flushPending();
+    events = folded;
+  }
+
+  // Summary breakdown
+  const countsByType: Record<string, number> = {};
+  const countsByOp: Record<string, number> = {};
+  for (const ev of events) {
+    const t = String(ev["type"] || "unknown");
+    countsByType[t] = (countsByType[t] || 0) + 1;
+    if (ev["op"]) {
+      const o = String(ev["op"]);
+      countsByOp[o] = (countsByOp[o] || 0) + 1;
+    }
+  }
+  const topOps = Object.entries(countsByOp)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 20)
+    .map(([op, count]) => ({ op, count }));
+
+  const page = events.slice(skip, skip + limit);
+  const nextCursor = skip + limit < events.length
+    ? encodeCursor({ skip: skip + limit, mode })
+    : null;
+
+  return makeResult({
+    session_id: s.session_id,
+    mode,
+    pid: wantPid,
+    resolved_sink: resolvedSink,
+    seq_window: [sinceSeq, untilSeq],
+    filter_vm_noise: filterVmNoise,
+    vm_noise_collapsed: vmCollapsedCount,
+    total_events: events.length,
+    returned: page.length,
+    counts_by_type: countsByType,
+    top_ops: topOps,
+    next_cursor: nextCursor,
+    truncated: nextCursor !== null,
+    events: page,
+  }, { traceRoot: s.trace_root, toolName: "slice_algo_trace" });
+});
+
 export const getApiFootprint = TOOLS.get("get_api_footprint")!.handler;
 export const listScripts = TOOLS.get("list_scripts")!.handler;
 export const getRoots = TOOLS.get("get_roots")!.handler;
@@ -2825,3 +3265,4 @@ export const getDecisionProbe = TOOLS.get("get_decision_probe")!.handler;
 export const getCallsByFunc = TOOLS.get("get_calls_by_func")!.handler;
 export const searchAll = TOOLS.get("search_all")!.handler;
 export const getObjectDetail = TOOLS.get("get_object_detail")!.handler;
+export const sliceAlgoTrace = TOOLS.get("slice_algo_trace")!.handler;

@@ -57,13 +57,13 @@ description: >-
 ## 二、工具分工与 TraceChrome MCP 取证准则
 
 ```text
-TraceChrome MCP（v0.7.0，35 个工具，Chromium 149 内核级异步无阻塞取证 + 跨进程原子写盘；默认有头模式，日志默认落盘 ~/Downloads/TraceChromeLog/）
-  ├─ 采集控制：browser_start（多 Agent 并发隔离、默认 profile=full & headless=false，支持 MOZ_DOM_JSCALL_ASYNC/SAMPLE_EVERY/TRACE_STACK_DEPTH）/ browser_navigate（preload_script）/ eval_js / wait_for / set_trace_config / browser_stop（固定预算汇总 + action_completed）
+TraceChrome MCP（v0.8.0，36 个工具，Chromium 149 内核级异步无阻塞取证 + 跨进程原子写盘 + 纯算级操作数/Wasm 内存追踪；默认有头模式，日志默认落盘 ~/Downloads/TraceChromeLog/）
+  ├─ 采集控制：browser_start（多 Agent 并发隔离、默认 profile=full & headless=false；纯算档 profile=algo 自动禁用 V8 JIT 防逃逸；支持 MOZ_DOM_ALGO_*/WASM_MEM_BYTES/JSCALL_ASYNC）/ browser_navigate（preload_script）/ eval_js / wait_for / set_trace_config / browser_stop（固定预算汇总 + action_completed）
   ├─ 网络报文：get_http_flows（request_kind + correlation_confidence + url_regex + Realm 分离 + fields/where）/ get_request_detail（响应 body + 独立 request_body: text|base64|none|save + 显式截断元信息 + encrypted_body 自动识别）/ get_websocket_handshakes / get_websocket_frames
-  ├─ 调用与源码：get_summary（流式 O(1) 内存 + v2 侧车缓存 + entropy source_histogram + degraded 标记）/ get_call_tree（roots_only）/ get_call_detail（ancestors 简写 + include_exceptions）/ get_calls_by_func（按 func_id 查全部调用与聚合）/ get_func_dict / list_scripts（parent_document_url/context_id/trigger_func_id）/ get_script_source（byte_range & around_col）
-  ├─ 高阶聚合与跨日志检索：get_api_footprint（include_workers_of + cursor）/ get_object_detail（离线宿主对象血缘/reflect/WebIDL 成员与 coverage 声明）/ search_all（7 类日志跨文件流式正则检索 + export_path 导出）/ get_roots / get_root_causes / get_exceptions / diff_sessions / get_messages（data_event/channel/direction/include_payload/max_preview_bytes）/ snapshot_scripts
+  ├─ 调用与源码：get_summary（流式 O(1) 内存 + v2 侧车缓存 + algo/entropy source_histogram + degraded 标记）/ get_call_tree（roots_only）/ get_call_detail（ancestors 简写 + include_exceptions）/ get_calls_by_func（按 func_id 查全部调用与聚合）/ get_func_dict / list_scripts（parent_document_url/context_id/trigger_func_id）/ get_script_source（byte_range & around_col）
+  ├─ 算法纯算切片与高阶聚合：slice_algo_trace（按 request_key / sink_seq_id 倒推切片，anchors 编解码边界 / ops_and_io 带操作数值运算符与 S-Box 查表 + VM 分发去噪 / wasm_io Wasm 线性内存前后快照）/ get_api_footprint（include_workers_of + cursor）/ get_object_detail（离线宿主对象血缘/reflect/WebIDL 成员与 coverage 声明）/ search_all（跨全部 8 类日志流式正则检索 + export_path 导出）/ get_roots / get_root_causes / get_exceptions / diff_sessions / get_messages / snapshot_scripts
   ├─ 二进制与状态机专查：get_blob（list/min_nonzero/verify_sha256 + 12 dtype 解码）/ get_canvas_sequences（Canvas 2D / WebGL / WebAudio 读回序列，分离 canvas_object_id 与 context_object_id）/ get_decision_probe（默认 detail=summary 不溢出 + exclude + args_path/args_equals + after_window_size）
-  └─ 全通道真值：get_records（流式 + seq 字节索引跳转 + 稀疏过滤游标推进 + interfaces/members/exclude_interfaces/通配符/until_seq/worker_instance_id/exception_name/stack_func/stack_col/exclude_fields/max_bytes_per_field=0 不截断 + Promise registered_by_call_id/async_origin_call_id）+ get_wasm
+  └─ 全通道真值：get_records（流式 + seq 字节索引跳转 + 稀疏过滤游标推进 + algo 通道 + Promise registered_by_call_id/async_origin_call_id）+ get_wasm（含导出函数入参/出参线性内存前后快照 mem_snapshots）
 
 本地宿主执行层（双引擎可选，按目标复杂度与用户要求二选一）
   ├─ 引擎 A（默认 · Node）：assets/rtproxy.js（rtwatch + rt_log + proxylog.jsonl + WeakMap fun_to_native）
@@ -123,7 +123,7 @@ TraceChrome MCP（v0.7.0，35 个工具，Chromium 149 内核级异步无阻塞�
 按当前所处阶段只读对应文档：
 
 ### 核心取证与工具规范
-- `references/tracechrome-mcp-tools.md`：TraceChrome MCP `v0.7.0` 35 工具用法、7 档 `trace_profile`、`extra_env` 调优、`get_object_detail` 离线对象详情、60+ 宿主对象与 `blobs/` 二进制解码、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
+- `references/tracechrome-mcp-tools.md`：TraceChrome MCP `v0.8.0` 36 工具用法、8 档 `trace_profile`（含 `algo` 纯算档）、`slice_algo_trace` 倒推切片、`extra_env` 调优、`get_object_detail` 离线对象详情、60+ 宿主对象与 `blobs/` 二进制解码、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
 - `references/tool-boundaries.md`：TraceChrome MCP、`rtproxy.js` / `iv8`、`code.js` / `code_iv8.py`、`test.py` 之间的严格职责边界
 - `references/iv8-runtime-guide.md`：**可选 Python `iv8`（社区版，C++ V8 + BOM/DOM/CSSOM）运行时接入、选型矩阵（Node vs `iv8`）、Trace 证据映射闭环与能力边界止损规则**
 - `references/scope-rules.md`：任务作用范围与文件改动边界

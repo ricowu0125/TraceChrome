@@ -522,6 +522,10 @@ export function packetDetail(
         pObj["post_body"] = sl.text;
         pObj["post_text_truncated"] = sl.truncated || (declaredPostBytes !== null && sl.returnedBytes < declaredPostBytes);
         pObj["post_returned_bytes"] = sl.returnedBytes;
+      } else if (hasPostB64) {
+        pObj["post_body_binary"] = true;
+        pObj["post_text_truncated"] = false;
+        pObj["post_returned_bytes"] = 0;
       }
       if (params["postJson"] !== undefined) {
         if (params["postJson"] !== null && typeof params["postJson"] === "string") {
