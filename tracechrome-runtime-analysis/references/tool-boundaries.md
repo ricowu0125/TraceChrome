@@ -56,12 +56,15 @@ TraceChrome MCP（`v0.8.0`）提供 **36 个工具**，直接驱动内核插桩�
 
 ---
 
-## 4. `code.js` / `code_iv8.py`（或 `runtime/*`）与 `test.py`（最终交付层）
+## 4. `code.js` / `code_iv8.py` / `algo.py`（或 `runtime/*`）与 `test.py`（最终交付层）
 
-- **`code.js` / `code_iv8.py`（或 `runtime/*`）**：
+- **`code.js` / `code_iv8.py`（补环境路线）**：
   - Node 路线负责固定大区宿主环境补全、`// 目标js` 原始逻辑及稳定导出入口 `get_参数名(input)`；`iv8` 路线负责 `iv8.JSContext` 初始化、基于证据的 `environment` 对齐、脚本加载执行及稳定 Python 导出函数 `get_参数名(input)`；
   - 禁止在 VMP / 解释器 / opcode handler 内部插装、下探针或改写算法逻辑；
-  - 禁止运行时读取 `trace_root` 日志或抓包文件。
+- **`algo.py` / `algo.js`（纯算还原路线，详见 `references/pure-algo-workflow.md`）**：
+  - 基于 `algo` 档与 `slice_algo_trace` 直接重建干净独立算法，无需 `rtproxy.js` 或 DOM 补环境约束；须通过 Trace 同输入逐字节对拍验证；
+- **通用底线（全部三条路线）**：
+  - 禁止运行时读取 `trace_root` 日志或抓包文件，禁止写死历史密文/token 冒充实时计算；
 - **`test.py`**：
-  - 负责调用 `code.js`（Node 子进程）或 `code_iv8.py`（直接 Python import）实时取值，组装完整请求面（Header/Cookie/Query/Body/前置请求/重定向/代理），发起真实请求并按最终业务口径验收；
+  - 负责调用 `code.js` / `code_iv8.py` / `algo.py` 实时取值，组装完整请求面（Header/Cookie/Query/Body/前置请求/重定向/代理），发起真实请求并按最终业务口径验收；
   - 请求失败时，优先做 **`test.py` 实际请求 vs TraceChrome `http_packet` 的请求面 diff**，排除 Header/Cookie/前置态偏差后再决定是否继续补环境。

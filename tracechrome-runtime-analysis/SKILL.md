@@ -2,16 +2,16 @@
 name: tracechrome-runtime-analysis
 description: >-
   仅用于 Web 客户端运行时分析、请求签名/设备遥测参数（如 h5st、a_bogus、sensor_data）、
-  前端人机校验交互流（Turnstile、滑块、点选等）与登录/WebSocket 协议的本地宿主兼容复现任务——
-  即需要基于浏览器采集证据并在本地 Node（assets/rtproxy.js + code.js）或可选 Python iv8（code_iv8.py）
-  迭代收敛并交付可独立运行的 code.js / code_iv8.py（或 runtime/*）、test.py、param_info.md 与 补环境进展清单.md 时才加载本 skill。
+  前端人机校验交互流（Turnstile、滑块、点选等）与登录/WebSocket 协议的本地复现任务——
+  支持三条路线：本地 Node 补环境（assets/rtproxy.js + code.js）、可选 Python iv8（code_iv8.py）
+  或纯算还原（基于 algo 档 + slice_algo_trace 还原独立 algo.py/algo.js），并交付可独立验证的 test.py。
   注意：本 skill 与 TraceChrome MCP 完全解耦；若只是单纯调用 trace / TraceChrome MCP
-  打开网页、抓包、查看日志、排查问题或测试浏览器功能（无需做本地宿主兼容复现），请勿加载本 skill。
+  打开网页、抓包、查看日志、排查问题或测试浏览器功能（无需做本地复现或纯算还原），请勿加载本 skill。
 ---
 
-# Skill: TraceChrome 浏览器运行时分析与本地宿主兼容复现
+# Skill: TraceChrome 浏览器运行时分析、本地宿主复现与纯算还原
 
-本 skill 面向 **Web 安全研究与客户端运行时技术分析**，将 **TraceChrome MCP（Chromium 内核级执行追踪层）** 与 **本地双引擎宿主兼容闭环（默认 Node `assets/rtproxy.js` + `code.js`；可选 Python `iv8` C++ V8 运行时 `code_iv8.py`）** 结合，聚焦脚本执行因果链、DOM/BOM 规范兼容与协议级可复现验证，覆盖 5 类技术研究场景：
+本 skill 面向 **Web 安全研究与客户端运行时技术分析**，将 **TraceChrome MCP（Chromium 内核级执行追踪层）** 与 **三条本地复现路线（路线 A 默认 Node 补环境 `code.js`；路线 B 可选 Python `iv8` `code_iv8.py`；路线 C 纯算还原 `algo.py`/`algo.js`）** 结合，覆盖 5 类技术研究场景：
 
 - `signature`：请求签名、摘要、编码与环境遥测参数分析（如 `h5st`、`a_bogus`、`black_box`、`sensor_data`）
 - `captcha`：前端人机校验与多阶段挑战交互流分析（Turnstile、reCAPTCHA、滑块、旋转、点选、九宫格、行为校验及凭证流转）
@@ -31,22 +31,22 @@ description: >-
 ### 2. 反假完成门禁（最高优先级）
 - **绝对禁止**把 TraceChrome 抓到的历史参数、token、`captchaBody`、密文、旧 `cf_clearance` 或成功响应体复制到 `code.js` / `test.py` 中冒充本地生成结果。
 - **绝对禁止**让交付版 `code.js` / `test.py` 在运行时读取 `trace_root` 日志或旧抓包文件来产出参数或响应（若仅做离线回放，必须明确标为 `dry_run / offline_replay`，不得宣称完成）。
-- **完成唯一口径**：当前 `node code.js` 或 `python3 code_iv8.py`（含 `runtime/*`）按显式输入**实时产出**目标值，且 `test.py` 用该实时值发出**真实请求并拿到目标业务放行响应**（验证码任务必须验证后续业务接口真正放行，不能只看校验接口返回成功；若使用 `iv8`，`add_resource`/`page.load.resources` 仅可注入静态脚本或当轮实时前置响应，严禁写死历史响应）。
+- **完成唯一口径**：当前 `node code.js`、`python3 code_iv8.py` 或纯算 `algo.py`/`algo.js`（含 `runtime/*`）按显式输入**实时产出**目标值，且 `test.py` 用该实时值发出**真实请求并拿到目标业务放行响应**（纯算路线须先通过 Trace 同输入逐字节对拍；验证码任务必须验证后续业务接口真正放行，不能只看校验接口返回成功；若使用 `iv8`，`add_resource`/`page.load.resources` 仅可注入静态脚本或当轮实时前置响应，严禁写死历史响应）。
 
 ### 3. 反浏览器自动化替代交付门禁
 - **允许**：使用 **TraceChrome MCP**（`browser_start` / `browser_navigate` / `eval_js` / `wait_for` / `browser_stop`）采集真实浏览器 trace 证据、验证页面状态和提取动态脚本。
 - **禁止**：把 TraceChrome 浏览器、Playwright、Puppeteer、Selenium 等自动化跑出的实时参数、页面结果或自动化脚本当作最终交付物替代本地 `code.js` + `test.py`。
 
-### 4. 反 VMP 内部插装与字节集 Diff 禁令
-- **绝对禁止**在 VMP / VM 解释器 / opcode handler / 字节码分发循环内部插装、下探针、加 Proxy、改写执行语义，或将内部探针沉淀进 `code.js`。
-- **绝对禁止**通过密文字节 diff、opcode diff、handler diff、bit 翻转差分来反推混淆算法或推进补环境。
-- **只允许外部边界对比**：
-  - `test.py` 实际请求与 TraceChrome `http_packet` 的请求面 diff（URL、Method、Header、Cookie、Query、Body 结构、重定向与会话态）；
-  - 本地 `proxylog.jsonl` 暴露的宿主缺口与 TraceChrome 浏览器真值（`run.jsonl`、`jscall`、`storage`、`cookie`、`event`、`entropy`）之间的外部语义差异。
+### 4. 反 VMP 内部插装与字节集 Diff 禁令（仅适用于 Node / `iv8` 补环境路线；纯算还原路线不适用）
+- 在 **Node / `iv8` 补环境路线**下，禁止在 VMP / VM 解释器 / opcode handler 内部插装、下探针、加 Proxy 或改写原脚本逻辑，也不做密文字节差分；只做外部请求面与宿主语义边界对比。
+- 若选择 **路线 C（纯算还原）**：直接使用 TraceChrome `algo` 档 + `slice_algo_trace` 读取内核级操作数真值、S-Box 查表与 Wasm 线性内存快照，按 `references/pure-algo-workflow.md` 直接重建干净纯算代码并用同输入逐字节对拍即可，不受补环境重约束限制。
 
-### 5. 目标出值优先与代理不可变门禁
-- **目标出值优先**：阶段 4-6 的首要目标是让目标 JS 在本地走到产出边界（函数返回 / 构造请求体 / Worker 返回值），不要在出值前泛补完整浏览器或无关指纹面（`canvas`/`webgl`/`audio`/`font` 等仅在目标链路确有读取且阻塞验证时补）。
-- **引擎选型原则**：默认优先使用 **Node（`assets/rtproxy.js` + `code.js`）**（源码全透明、零闭源黑盒、易交付）；若 `get_api_footprint` / `get_object_detail` 显示目标强依赖密集 WebIDL 原型链/receiver 校验、重度 DOM/CSSOM 操作与 HTML 流式加载生命周期，或用户明确指定，可选用 **Python `iv8`（`code_iv8.py`，见 `references/iv8-runtime-guide.md`）**，并在 `补环境进展清单.md` 记录选型依据与边界评估。
+### 5. 路线选型与补环境门禁（`rtproxy.js` / `fun_to_native` 等仅适用于补环境路线）
+- **三路线选型原则**：
+  - **路线 A（默认 · Node 补环境 `assets/rtproxy.js` + `code.js`）**：适合直接运行原始目标 JS、需全源码透明可控的常规/中度场景；
+  - **路线 B（可选 · Python `iv8` `code_iv8.py`，见 `references/iv8-runtime-guide.md`）**：适合强依赖密集 WebIDL 原型链/receiver 校验、重度 DOM/CSSOM 与 HTML 流式生命周期的场景；
+  - **路线 C（可选 · 纯算还原 `algo.py`/`algo.js`，见 `references/pure-algo-workflow.md`）**：适合算法边界清晰或用户明确要求纯算/无浏览器宿主依赖的场景——只需遵守 `pure-algo-workflow.md` 的 3 条轻量原则（锚点先行、同输入逐字节对拍、反假完成），无需套用下方补环境细则。
+- **目标出值优先（补环境路线）**：阶段 4-6 的首要目标是让目标 JS 在本地走到产出边界（函数返回 / 构造请求体 / Worker 返回值），不要在出值前泛补完整浏览器或无关指纹面（`canvas`/`webgl`/`audio`/`font` 等仅在目标链路确有读取且阻塞验证时补）。
 - **代理副本与防篡改（Node 路线）**：补环境前必须将本 skill 的 `assets/rtproxy.js` 复制到项目目录 `assets/rtproxy.js`，`code.js` / `runtime/*.code.js` 只能以相对路径 `require("./assets/rtproxy.js")` 引用项目副本；不得擅自改写代理的观察逻辑或抽样丢弃 `proxylog.jsonl` 事件（关闭控制台刷屏可设 `rt_loginfo = false`）。
 - **补入双证原则**：本地 `proxylog.jsonl` / `iv8 debug` 监控日志 / 报错仅产生**候选缺口（`candidate_gap`）**；每个准备写入 `code.js` 或 `iv8 environment` 的环境值、descriptor、prototype、异常外观和缺失外观，必须回到 **TraceChrome 会话证据**确认真实存在性与因果作用（浏览器不存在的字段保持缺失外观，不得凭空乱补）。
 - **无痕 native 外观**：Node 路线中每个补出的宿主方法、getter/setter、构造器都必须立即在所在大区用 `fun_to_native(fn)`（基于 `WeakMap`，不挂任何可枚举或 Symbol 属性）做 `Function.prototype.toString` 保护；`iv8` 路线中少量定向 JS 补丁使用 `__iv8__.wrapNative(fn, name)`。
@@ -65,18 +65,20 @@ TraceChrome MCP（v0.8.0，36 个工具，Chromium 149 内核级异步无阻塞�
   ├─ 二进制与状态机专查：get_blob（list/min_nonzero/verify_sha256 + 12 dtype 解码）/ get_canvas_sequences（Canvas 2D / WebGL / WebAudio 读回序列，分离 canvas_object_id 与 context_object_id）/ get_decision_probe（默认 detail=summary 不溢出 + exclude + args_path/args_equals + after_window_size）
   └─ 全通道真值：get_records（流式 + seq 字节索引跳转 + 稀疏过滤游标推进 + algo 通道 + Promise registered_by_call_id/async_origin_call_id）+ get_wasm（含导出函数入参/出参线性内存前后快照 mem_snapshots）
 
-本地宿主执行层（双引擎可选，按目标复杂度与用户要求二选一）
-  ├─ 引擎 A（默认 · Node）：assets/rtproxy.js（rtwatch + rt_log + proxylog.jsonl + WeakMap fun_to_native）
-  │  + assets/node-v8-undetectable-addon（document.all 原生 V8 undetectable 底座，按需）→ 产出 code.js（或 runtime/*.code.js）
-  └─ 引擎 B（可选 · Python iv8）：iv8.JSContext（C++ 原生 V8 + BOM/DOM/CSSOM + 流式 page.load + debug API 监控 + 可信事件）
-     → 产出 code_iv8.py（或 runtime/*.iv8.py）；详读 references/iv8-runtime-guide.md（明确社区版无布局/真多上下文 Worker/真实网络栈等边界）
+本地复现层（三条路线按目标特点与用户要求任选其一）
+  ├─ 路线 A（默认 · Node 补环境）：assets/rtproxy.js（rtwatch + rt_log + proxylog.jsonl + WeakMap fun_to_native）
+  │  + assets/node-v8-undetectable-addon（按需）→ 产出 code.js（或 runtime/*.code.js）
+  ├─ 路线 B（可选 · Python iv8 补环境）：iv8.JSContext（C++ 原生 V8 + BOM/DOM/CSSOM + 流式 page.load + debug 监控）
+  │  → 产出 code_iv8.py（或 runtime/*.iv8.py）；详读 references/iv8-runtime-guide.md
+  └─ 路线 C（可选 · 纯算还原）：TraceChrome algo 档（自动关 JIT）+ slice_algo_trace（anchors 定界 → ops_and_io/wasm_io 取真值）
+     → 直接还原独立 algo.py / algo.js / algo.go（无浏览器宿主依赖、轻约束）；详读 references/pure-algo-workflow.md
 
 最终交付物（任务目录）
-  ├─ code.js 或 code_iv8.py（或多模块 runtime/*）  # 宿主环境 + 目标 JS + 稳定导出 get_xxx(input)
-  ├─ assets/rtproxy.js                              # 仅 Node 路线需要：项目本地独立代理副本
-  ├─ test.py                                        # 真实请求编排、会话状态管理与业务放行验证
-  ├─ param_info.md                                  # 参数规格、所选引擎说明、入口与验证口径（按需）
-  └─ 补环境进展清单.md                               # AI 自动维护的 Checkpoint 状态文件
+  ├─ code.js / code_iv8.py / algo.py（或多模块 runtime/*）  # 补环境或纯算实现 + 稳定导出 get_xxx(input)
+  ├─ assets/rtproxy.js                                      # 仅路线 A（Node 补环境）需要
+  ├─ test.py                                                # 真实请求编排、会话状态管理与业务放行验证（纯算含同输入对拍）
+  ├─ param_info.md                                          # 参数规格、所选路线说明、入口与验证口径（按需）
+  └─ 补环境进展清单.md                                       # Checkpoint 状态文件（长任务续跑用）
 ```
 
 ### TraceChrome MCP 快速取证规则
@@ -126,6 +128,7 @@ TraceChrome MCP（v0.8.0，36 个工具，Chromium 149 内核级异步无阻塞�
 - `references/tracechrome-mcp-tools.md`：TraceChrome MCP `v0.8.0` 36 工具用法、8 档 `trace_profile`（含 `algo` 纯算档）、`slice_algo_trace` 倒推切片、`extra_env` 调优、`get_object_detail` 离线对象详情、60+ 宿主对象与 `blobs/` 二进制解码、`trace_root` 目录结构与大日志无损取证（`search/range/get`）
 - `references/tool-boundaries.md`：TraceChrome MCP、`rtproxy.js` / `iv8`、`code.js` / `code_iv8.py`、`test.py` 之间的严格职责边界
 - `references/iv8-runtime-guide.md`：**可选 Python `iv8`（社区版，C++ V8 + BOM/DOM/CSSOM）运行时接入、选型矩阵（Node vs `iv8`）、Trace 证据映射闭环与能力边界止损规则**
+- `references/pure-algo-workflow.md`：**可选纯算还原路线（`algo` 档 + `slice_algo_trace` 极简 4 步闭环、仅 3 条轻量原则、同输入逐字节对拍，不受补环境重约束限制）**
 - `references/scope-rules.md`：任务作用范围与文件改动边界
 - `references/progress-checklist.md`：`补环境进展清单.md` 的标准结构与 Checkpoint 写法
 
