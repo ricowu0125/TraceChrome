@@ -2851,6 +2851,9 @@ function isSinkMatch(rec: Rec, sinkType: string, urlContains: string): boolean {
   if (rtype === "net_sink") {
     return sinkType === "any" || sinkType === "fetch" || sinkType === "xhr";
   }
+  if (rtype === "cookie_sink") {
+    return sinkType === "any" || sinkType === "cookie";
+  }
   if (rtype === "ws_bind" || (iface === "WebSocket" && member === "send")) {
     return sinkType === "any" || sinkType === "websocket";
   }
@@ -2885,7 +2888,7 @@ tool(
       sink_type: { type: "string", enum: ["any", "fetch", "xhr", "websocket", "cookie"], default: "any", description: "auto-locate latest matching sink when neither sink_seq_id nor request_key nor since_seq is provided" },
       url_contains: { type: "string", description: "optional URL substring filter when auto-locating sink via sink_type" },
       pid: { type: "integer", description: "optional renderer PID filter (auto-inferred from resolved sink when omitted)" },
-      window: { type: "integer", default: 5000, description: "backward seq window size from sink_seq_id (1..50000; default 5000)" },
+      window: { type: "integer", default: 5000, description: "backward seq window size from sink_seq_id (1..500000; default 5000 for ops_and_io/all; for mode='anchors' when omitted, scans all anchors up to sink and returns the latest limit anchors)" },
       since_seq: { type: "integer", description: "explicit lower bound global seq (overrides sink_seq_id - window)" },
       until_seq: { type: "integer", description: "explicit upper bound global seq (overrides sink_seq_id)" },
       mode: {
@@ -2914,7 +2917,10 @@ tool(
   const s = sessionOf(args, mgr || getMgr());
   const mode = String(args["mode"] || "anchors") as "anchors" | "ops_and_io" | "wasm_io" | "all";
   const filterVmNoise = args["filter_vm_noise"] !== false;
-  const windowSize = Math.min(Math.max(Number(args["window"] ?? 5000), 1), 50000);
+  const hasExplicitWindow = args["window"] !== undefined && args["window"] !== null;
+  const hasExplicitSince = args["since_seq"] !== undefined && args["since_seq"] !== null;
+  const windowSize = Math.min(Math.max(Number(args["window"] ?? 5000), 1), 500000);
+  const anchorFullTail = mode === "anchors" && !hasExplicitWindow && !hasExplicitSince;
   const limit = Math.min(Math.max(Number(args["limit"] ?? 200), 1), 1000);
   const cur = args["cursor"] ? decodeCursor(args["cursor"]) as Rec : {};
   const skip = typeof cur["skip"] === "number" ? cur["skip"] : 0;
@@ -2955,7 +2961,7 @@ tool(
 
   if (args["sink_seq_id"] !== undefined && args["sink_seq_id"] !== null) {
     untilSeq = Number(args["sink_seq_id"]);
-    if (sinceSeq === null) sinceSeq = Math.max(0, untilSeq - windowSize);
+    if (sinceSeq === null) sinceSeq = anchorFullTail ? 0 : Math.max(0, untilSeq - windowSize);
   } else if (targetOriginCallId !== null) {
     // Match exact net_sink in algo/*.jsonl or fetch/XHR.send in run.jsonl for (wantPid, targetOriginCallId)
     let bestSeq = -1;
@@ -2984,7 +2990,7 @@ tool(
     if (bestSeq < 0) scanForOrigin(runPath);
     if (bestSeq >= 0) {
       untilSeq = bestSeq;
-      if (sinceSeq === null) sinceSeq = Math.max(0, untilSeq - windowSize);
+      if (sinceSeq === null) sinceSeq = anchorFullTail ? 0 : Math.max(0, untilSeq - windowSize);
     }
   } else if (sinceSeq === null && untilSeq === null) {
     // Auto-find latest matching sink when sink_type or url_contains is given (or default latest sink)
@@ -2994,7 +3000,8 @@ tool(
     const scanSink = (p: string) => {
       if (!fs.existsSync(p)) return;
       streamLines(p, (line) => {
-        if (!line.includes('"net_sink"') && !line.includes('"ws_bind"') &&
+        if (!line.includes('"net_sink"') && !line.includes('"cookie_sink"') &&
+            !line.includes('"ws_bind"') &&
             !line.includes('"send"') && !line.includes('"fetch"') && !line.includes('"set cookie"')) return;
         let rec: Rec;
         try { rec = JSON.parse(line) as Rec; } catch { return; }
@@ -3021,7 +3028,7 @@ tool(
     scanSink(runPath);
     if (bestSeq >= 0) {
       untilSeq = bestSeq;
-      sinceSeq = Math.max(0, untilSeq - windowSize);
+      sinceSeq = anchorFullTail ? 0 : Math.max(0, untilSeq - windowSize);
       if (wantPid === null && resolvedSink && typeof resolvedSink["pid"] === "number") {
         wantPid = resolvedSink["pid"] as number;
       }
@@ -3073,13 +3080,14 @@ tool(
         try { rec = JSON.parse(line) as Rec; } catch { return; }
         if (!inRange(rec)) return;
         const rtype = String(rec["type"] || "");
-        if (mode === "anchors" && rtype !== "algo_anchor" && rtype !== "net_sink" && rtype !== "ws_bind") {
+        if (mode === "anchors" && rtype !== "algo_anchor" && rtype !== "net_sink" &&
+            rtype !== "cookie_sink" && rtype !== "ws_bind") {
           return;
         }
         if (mode === "ops_and_io" && rtype === "vm_dispatch" && !filterVmNoise) {
           return;
         }
-        if (opFilterSet && rtype !== "net_sink" && rtype !== "ws_bind") {
+        if (opFilterSet && rtype !== "net_sink" && rtype !== "cookie_sink" && rtype !== "ws_bind") {
           const op = String(rec["op"] || "");
           if (!opFilterSet.has(op)) return;
         }
@@ -3228,8 +3236,13 @@ tool(
     .slice(0, 20)
     .map(([op, count]) => ({ op, count }));
 
-  const page = events.slice(skip, skip + limit);
-  const nextCursor = skip + limit < events.length
+  // For mode='anchors' without explicit since_seq/window, return the latest `limit`
+  // anchors leading straight into the sink (still chronologically ordered), unless paginated via cursor.
+  const effectiveEvents = (anchorFullTail && skip === 0 && events.length > limit)
+    ? events.slice(events.length - limit)
+    : events;
+  const page = effectiveEvents.slice(skip, skip + limit);
+  const nextCursor = (!anchorFullTail && skip + limit < events.length)
     ? encodeCursor({ skip: skip + limit, mode })
     : null;
 

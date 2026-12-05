@@ -255,10 +255,42 @@ tool(
       note: "not running",
     });
   }
-  dropCdp(s);
   let rc: number | null = null;
-  const exitPath = "sigterm_grace";
-  if (s.chrome_pgid) {
+  let exitPath = "sigterm_grace";
+  // v0.8.1: Try graceful CDP Browser.close first so renderers run
+  // Isolate::Deinit + atexit(FlushAlgoTrace) before SIGTERM fallback.
+  if (s.state === STATE_RUNNING && s.chrome_pgid) {
+    let cdp = CDPClients.get(s.session_id);
+    let ownedTmpCdp = false;
+    if (!cdp && s.devtools_ws) {
+      try {
+        cdp = new CdpClient(s.devtools_ws);
+        ownedTmpCdp = true;
+      } catch {
+        cdp = undefined;
+      }
+    }
+    if (cdp) {
+      try {
+        await cdp.call("Browser.close", {}, 1200);
+        const deadline = Date.now() + 1500;
+        while (Date.now() < deadline && chromeMod.groupAlive(s.chrome_pgid)) {
+          await new Promise((r) => setTimeout(r, 80));
+        }
+        if (!chromeMod.groupAlive(s.chrome_pgid)) {
+          exitPath = "cdp_browser_close";
+        }
+      } catch {
+        /* fallback to SIGTERM */
+      } finally {
+        if (ownedTmpCdp) {
+          try { cdp.close(); } catch { /* ignore */ }
+        }
+      }
+    }
+  }
+  dropCdp(s);
+  if (s.chrome_pgid && exitPath !== "cdp_browser_close") {
     rc = await chromeMod.killGroupAsync(
       s.chrome_pgid, args["grace_ms"] !== undefined ? args["grace_ms"] : 3000);
   }

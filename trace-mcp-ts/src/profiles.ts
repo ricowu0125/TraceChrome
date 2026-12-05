@@ -68,6 +68,7 @@ export const KNOWN_MOZ_DOM_VARS = new Set([
   "MOZ_DOM_ALGO_ANCHORS",
   "MOZ_DOM_ALGO_URL",
   "MOZ_DOM_ALGO_LIMIT",
+  "MOZ_DOM_ALGO_RING",
   "MOZ_DOM_ALGO_VM_DISPATCH",
   "MOZ_DOM_ALGO_KEYED",
 ]);
@@ -188,6 +189,7 @@ export const PROFILES: Record<string, Record<string, string>> = {
     MOZ_DOM_ALGO_ANCHORS: "1",
     MOZ_DOM_ALGO_URL: "1",
     MOZ_DOM_ALGO_LIMIT: "500000",
+    MOZ_DOM_ALGO_RING: "100000",
     MOZ_DOM_ALGO_VM_DISPATCH: "1",
     MOZ_DOM_ALGO_KEYED: "1",
     MOZ_DOM_TRACE_UNFILTER:
