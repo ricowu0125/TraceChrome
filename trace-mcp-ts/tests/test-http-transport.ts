@@ -36,6 +36,10 @@ test("http-transport: full MCP face over HTTP", async (t) => {
     assert.equal(body.jsonrpc, "2.0");
     assert.equal(body.id, 1);
     assert.equal(body.result.serverInfo.name, "trace-test");
+    assert.equal(typeof body.result.instructions, "string");
+    for (const token of ["run.jsonl", "jscall/", "algo/", "http_packet/", "wasm/", "blobs/", "slice_algo_trace"]) {
+      assert.ok(body.result.instructions.includes(token), `instructions should describe ${token}`);
+    }
   });
 
   let sessionId = "";

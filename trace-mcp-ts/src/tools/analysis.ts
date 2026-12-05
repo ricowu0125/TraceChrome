@@ -2871,14 +2871,13 @@ function isSinkMatch(rec: Rec, sinkType: string, urlContains: string): boolean {
 
 tool(
   "slice_algo_trace",
-  "Algorithm/pure-compute backward slicer (v0.8.0): anchors on a network/cookie sink " +
-  "(via sink_seq_id, HTTP request_key, or sink_type+url_contains) and merges unified-seq " +
+  "Algorithm/pure-compute backward slicer (v0.8.1): anchors on a network/cookie sink " +
+  "(via sink_seq_id, HTTP request_key, or sink_type+url_contains, including net_sink/cookie_sink/ws_bind) and merges unified-seq " +
   "events across algo/trace_algo_process_*.jsonl (operand-valued Bitwise/Arith/BigInt/Math.imul ops, " +
-  "S-Box GetKeyedProperty/SetKeyedProperty lookups, JSON/URI/String/TypedArray/DataView anchors, " +
+  "S-Box GetKeyedProperty/SetKeyedProperty lookups, JSON/URI/String/TypedArray/DataView/atob/btoa/TextEncoder/TextDecoder anchors, " +
   "SwitchOnSmiNoFeedback VM dispatch), run.jsonl (btoa/atob/TextEncoder/SubtleCrypto/getRandomValues/XHR/fetch/WS/cookie), " +
   "and wasm/trace_wasm_process_*.jsonl (exported Wasm pre/post Linear Memory snapshots). " +
-  "Workflow: start with mode='anchors' to bracket plaintext->compress->encrypt->encode seq range, " +
-  "then query mode='ops_and_io' (with filter_vm_noise=true) or mode='wasm_io' on that exact seq window.",
+  "Supports modes 'anchors', 'ops_and_io', 'wasm_io', and 'all'.",
   {
     type: "object",
     properties: {

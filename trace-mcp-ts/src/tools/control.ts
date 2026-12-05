@@ -100,7 +100,8 @@ tool(
           "codec anchors JSON.stringify/parse/encodeURIComponent + entropy + caught exception_throw + Reflect/Intl/iterator + unfiltered high-freq APIs); " +
           "'algo'=full + V8 Ignition operand-valued operators (BitwiseXor/And/Or/Shift/Add/Sub/Mul/Mod/BigInt/Math.imul), " +
           "S-Box table lookups (GetKeyedProperty/SetKeyedProperty), VM switch dispatch tagging (SwitchOnSmiNoFeedback), " +
-          "codec/TypedArray/DataView anchors, AND automatic --js-flags=--no-sparkplug --no-maglev --no-turbofan to prevent JIT escape (pair with slice_algo_trace); " +
+          "codec/TypedArray/DataView/atob/btoa/TextEncoder/TextDecoder anchors, net_sink/cookie_sink flushes (default 100k per-thread ring MOZ_DOM_ALGO_RING=100000; 0=streaming), " +
+          "AND automatic --js-flags=--no-sparkplug --no-maglev --no-turbofan (pair with slice_algo_trace); " +
           "'network'=jscall+HTTP+WebSocket; 'wasm'=jscall+Wasm; 'jscall'=dom+JS call tree/dict/sources; " +
           "'dom'=DOM+event+storage+cookie; 'minimal'=DOM get/set only; " +
           "'jscall-opcode'=jscall+per-bytecode trace (auto-disables JIT; huge output).",
@@ -222,8 +223,8 @@ tool(
 
 tool(
   "browser_stop",
-  "Stop chrome for the session: SIGTERM -> grace -> SIGKILL the whole process " +
-  "group, then wait for jsonl sizes to settle (non-blocking async). Returns compact " +
+  "Stop chrome for the session: attempts graceful CDP Browser.close first (flushing renderer ring buffers), " +
+  "falling back to SIGTERM -> grace -> SIGKILL on the process group, then waits for jsonl sizes to settle (non-blocking async). Returns compact " +
   "fixed-budget confirmation (action_completed, rc, exit_path, total_files, total_bytes, " +
   "by_category, source_files, bounded files summary). Pass include_files=true / max_files to inspect more files.",
   {
