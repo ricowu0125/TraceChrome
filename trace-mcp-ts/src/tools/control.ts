@@ -317,7 +317,7 @@ tool(
   const classifyCategory = (rel: string): string => {
     const first = rel.split(path.sep)[0] || "";
     if (rel === "run.jsonl") return "domtrace";
-    if (["jscall", "algo", "http_packet", "blobs", "cookie", "storage", "event", "wasm", "entropy"].includes(first)) {
+    if (["jscall", "algo", "debugger", "http_packet", "blobs", "cookie", "storage", "event", "wasm", "entropy"].includes(first)) {
       return first;
     }
     return "other";
@@ -442,6 +442,10 @@ tool(
     properties: {
       session_id: { type: "string" },
       url: { type: "string" },
+      target_id: {
+        type: "string",
+        description: "optional target_id from list_targets (defaults to main page target)",
+      },
       preload_script: {
         type: "string",
         description: "optional JS source injected before page scripts via CDP Page.addScriptToEvaluateOnNewDocument",
@@ -458,6 +462,7 @@ tool(
   const s = sessionOf(args, m);
   const cli = cdpFor(s);
   const t0 = Date.now();
+  const targetId = typeof args["target_id"] === "string" ? args["target_id"] : undefined;
   let preloadIdentifier: string | null = null;
   let res: Record<string, any>;
   try {
@@ -465,11 +470,15 @@ tool(
       const pre = await cli.addScriptToEvaluateOnNewDocument(
         args["preload_script"],
         args["timeout_ms"] !== undefined ? Math.min(args["timeout_ms"], 10000) : 10000,
+        targetId,
       );
       preloadIdentifier = typeof pre["identifier"] === "string" ? pre["identifier"] : null;
     }
     res = await cli.navigate(
-      args["url"], args["timeout_ms"] !== undefined ? args["timeout_ms"] : 30000);
+      args["url"],
+      args["timeout_ms"] !== undefined ? args["timeout_ms"] : 30000,
+      targetId,
+    );
   } catch (e) {
     if (e instanceof CdpError) throw new ToolError(e.message);
     throw e;
@@ -492,13 +501,17 @@ tool(
 
 tool(
   "eval_js",
-  "Evaluate JS in the page via CDP Runtime.evaluate (single-shot call; " +
-  "Runtime.enable is NOT used).",
+  "Evaluate JS in the page (or a specific iframe/Worker target_id from list_targets) " +
+  "via CDP Runtime.evaluate (single-shot call; Runtime.enable is NOT used).",
   {
     type: "object",
     properties: {
       session_id: { type: "string" },
       expression: { type: "string" },
+      target_id: {
+        type: "string",
+        description: "optional target_id from list_targets (iframe, worker, service_worker, or page; defaults to main page)",
+      },
       await_promise: { type: "boolean", default: false },
       return_by_value: { type: "boolean", default: true },
       timeout_ms: { type: "integer", default: 10000 },
@@ -509,18 +522,22 @@ tool(
   const m = mgr || getMgr();
   const s = sessionOf(args, m);
   const cli = cdpFor(s);
+  const targetId = typeof args["target_id"] === "string" ? args["target_id"] : undefined;
   let res: Record<string, any>;
   try {
     res = await cli.evaluate(
       args["expression"],
       !!args["await_promise"],
       args["return_by_value"] !== undefined ? !!args["return_by_value"] : true,
-      args["timeout_ms"] !== undefined ? args["timeout_ms"] : 10000);
+      args["timeout_ms"] !== undefined ? args["timeout_ms"] : 10000,
+      targetId,
+    );
   } catch (e) {
     if (e instanceof CdpError) throw new ToolError(e.message);
     throw e;
   }
   return makeResult({
+    ...(targetId ? { target_id: targetId } : {}),
     result: res["result"],
     exception_details: res["exceptionDetails"],
   });

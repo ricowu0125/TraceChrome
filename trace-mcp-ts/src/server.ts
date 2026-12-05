@@ -19,6 +19,7 @@ import "./tools/net";
 import "./tools/session_tools";
 import "./tools/wasm";
 import "./tools/analysis";
+import "./tools/cdp_tools";
 import { version } from "./version";
 
 export const PROTOCOL_VERSION = "2024-11-05";
@@ -47,6 +48,7 @@ export const SERVER_INSTRUCTIONS = [
   "- `event/trace_event_process_<pid>.jsonl` (log='event'): DOM/UI/Message/Timer event registrations and dispatches (`eventId`, `target`, `listener`). Tools: `get_records`, `get_messages`, `search_all`.",
   "- `entropy/trace_entropy_process_<pid>.jsonl` (log='entropy'): Non-deterministic source reads (`Math.random`, `Date.now`, `performance.now`, `crypto.getRandomValues`, `crypto.randomUUID`). Tools: `get_records`, `search_all`.",
   "- `blobs/<sha256>.bin`: Raw binary buffers referenced by `bufferSummary.full_ref` (Canvas ImageData, ArrayBuffer/TypedArray, WebAudio/WebGL). Tools: `get_blob`, `get_canvas_sequences`.",
+  "- `debugger/logpoints.jsonl`: Server-side CDP Debugger logpoint sampling hits (`hit_index`, `logpoint_id`, `target_id`, `location`, `values`, `scope`, `stack`). Tool: `debugger_logpoints`.",
   "- `instrumented_interfaces.json` & `chrome.log`: Hooked WebIDL interface inventory and Chromium stdout/stderr log.",
   "",
   "## Cross-File Correlation Keys",
@@ -55,6 +57,7 @@ export const SERVER_INSTRUCTIONS = [
   "- `origin_call_id` / `call_id`: Links DOM, HTTP (`origin_pid` + `origin_call_id`), WebSocket, cookie, and algo records to JS calls in `jscall/`.",
   "- `func_id`: Maps calls and algo records to `{sha256, url, name, line, col}` in `jscall/*.dict.jsonl`.",
   "- `context_id`: Identifies each execution realm (Window, iframe, DedicatedWorker/ServiceWorker).",
+  "- `target_id`: CDP target identifier for main page, cross-origin iframes, Web Workers, and Service Workers (`list_targets`, `eval_js`, `browser_navigate`, `set_fetch_rules`, `debugger_logpoints`).",
   "- `request_key`: Identifies an HTTP flow in `get_http_flows`, `get_request_detail`, and `slice_algo_trace`.",
   "",
   "## Profiles (`browser_start.trace_profile`)",
@@ -62,8 +65,9 @@ export const SERVER_INSTRUCTIONS = [
   "- `algo`: `full` + V8 Ignition operand-valued ops/S-Box/VM-dispatch/codec anchors (`algo/`) with V8 JIT disabled (`--no-sparkplug --no-maglev --no-turbofan`).",
   "- `network`: `jscall` + HTTP + WebSocket; `wasm`: `jscall` + Wasm; `jscall`: DOM + JS call tree/dict/sources; `dom`: DOM + event + storage + cookie; `minimal`: DOM get/set only; `jscall-opcode`: `jscall` + per-bytecode JSCO sidecar.",
   "",
-  "## Tool Directory (36 Tools)",
-  "- Browser & Session: `browser_start`, `browser_navigate`, `eval_js`, `wait_for`, `set_trace_config`, `browser_status`, `browser_stop`, `list_sessions`, `get_session_status`, `cleanup_session`.",
+  "## Tool Directory (39 Tools)",
+  "- Browser, Targets & Session: `browser_start`, `browser_navigate`, `eval_js`, `list_targets`, `wait_for`, `set_trace_config`, `browser_status`, `browser_stop`, `list_sessions`, `get_session_status`, `cleanup_session`.",
+  "- Interception & Live Sampling: `set_fetch_rules`, `debugger_logpoints`.",
   "- Summary & Query: `get_summary`, `get_records`, `search_all`, `diff_sessions`.",
   "- Network & WebSocket: `get_http_flows`, `get_request_detail`, `get_websocket_handshakes`, `get_websocket_frames`.",
   "- Scripts, Calls & Exceptions: `list_scripts`, `get_script_source`, `snapshot_scripts`, `get_func_dict`, `get_roots`, `get_root_causes`, `get_call_tree`, `get_call_detail`, `get_calls_by_func`, `get_exceptions`.",

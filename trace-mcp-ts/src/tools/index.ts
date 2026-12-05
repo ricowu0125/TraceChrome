@@ -5,4 +5,5 @@ import "./net";
 import "./session_tools";
 import "./wasm";
 import "./analysis";
+import "./cdp_tools";
 export { TOOLS, ToolError } from "./common";

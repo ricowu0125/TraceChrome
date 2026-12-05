@@ -1,6 +1,6 @@
 {
   "name": "trace-mcp-ts",
-  "version": "0.8.1",
+  "version": "0.8.2",
   "description": "Trace MCP server (TypeScript): control Chromium, consume domtrace/jscall/http/wasm/entropy logs, supporting both Streamable HTTP (dist/node-main.js) and stdio (dist/server-main.js) transports.",
   "private": true,
   "engines": {

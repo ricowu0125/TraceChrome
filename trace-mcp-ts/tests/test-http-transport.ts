@@ -37,7 +37,7 @@ test("http-transport: full MCP face over HTTP", async (t) => {
     assert.equal(body.id, 1);
     assert.equal(body.result.serverInfo.name, "trace-test");
     assert.equal(typeof body.result.instructions, "string");
-    for (const token of ["run.jsonl", "jscall/", "algo/", "http_packet/", "wasm/", "blobs/", "slice_algo_trace"]) {
+    for (const token of ["run.jsonl", "jscall/", "algo/", "http_packet/", "wasm/", "blobs/", "debugger/logpoints.jsonl", "slice_algo_trace", "list_targets", "set_fetch_rules", "debugger_logpoints"]) {
       assert.ok(body.result.instructions.includes(token), `instructions should describe ${token}`);
     }
   });
@@ -52,16 +52,17 @@ test("http-transport: full MCP face over HTTP", async (t) => {
     assert.match(sessionId, /^[0-9a-f-]{36}$/);
   });
 
-  await t.test("tools/list returns 36 tools with schemas", async () => {
+  await t.test("tools/list returns 39 tools with schemas", async () => {
     const r = await req(handle.port, "POST", "/mcp", {
       jsonrpc: "2.0", id: 2, method: "tools/list",
     }, sessionId);
     assert.equal(r.status, 200);
     const body = JSON.parse(r.body);
     const tools = body.result.tools as Array<{ name: string }>;
-    assert.equal(tools.length, 36, `expected 36 tools, got ${tools.length}`);
+    assert.equal(tools.length, 39, `expected 39 tools, got ${tools.length}`);
     const names = new Set(tools.map((t2) => t2.name));
     for (const expect of [
+      "list_targets", "set_fetch_rules", "debugger_logpoints",
       "browser_start", "browser_stop", "get_call_tree", "get_summary", "list_sessions",
       "get_api_footprint", "list_scripts", "get_roots", "get_root_causes",
       "get_exceptions", "diff_sessions", "get_messages", "snapshot_scripts",
